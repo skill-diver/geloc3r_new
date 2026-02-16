@@ -1,0 +1,15 @@
+# Training artifacts
+checkpoints/
+checkpoint/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.so
+
+# Environment folders
+.venv/
+venv/
+
+# Tooling
+.DS_Store
