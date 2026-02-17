@@ -47,7 +47,7 @@ CUDA_VISIBLE_DEVICES=5,6,7 torchrun --nproc_per_node=3 --rdzv-endpoint=localhost
     --train_dataset "10_000 @ ScanNetpp(split='train', resolution=[(512, 384), (512, 336), (512, 288)], transform=ColorJitter)" \
     --test_dataset "1_000 @ ScanNet1500(resolution=(512, 384), seed=777)" \
     --model "Reloc3rRelpose(img_size=512)" \
-    --pretrained "/home/jingxing/reloc3r_exp/checkpoints/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth" \
+    --pretrained "/home/jingxing/reloc3r_FAR_onlyworksonscannet_problem_figured_out/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth" \
     --lr 1e-5 --warmup_epochs 0 --epochs 400 --batch_size 6 --accum_iter 1 \
     --save_freq 10 --keep_freq 10 --eval_freq 400 \
     --freeze_encoder \

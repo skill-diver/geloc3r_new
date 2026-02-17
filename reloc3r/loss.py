@@ -481,8 +481,8 @@ def compute_far_loss(output1, output2, device):
         
         # 3. 描述子一致性损失：使用对应关系权重加权的描述子相似性
         B, H, W, D = desc1.shape
-        desc1_flat = desc1.view(B, H*W, D)  # [B, N_full, D]
-        desc2_flat = desc2.view(B, H*W, D)  # [B, N_full, D]
+        desc1_flat = desc1.reshape(B, H * W, D)  # [B, N_full, D]
+        desc2_flat = desc2.reshape(B, H * W, D)  # [B, N_full, D]
         
         # 下采样匹配w_i的维度
         stride = 4
@@ -1106,80 +1106,57 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         # Pose Consistency Loss (T_reg vs T_solver)
         if output1 is not None and output2 is not None and hasattr(model, 'fusion_transformer'):
             try:
-                # Get descriptors and generate correspondence weights
-                if 'desc' in output1 and 'desc' in output2:
-                    desc1 = output1['desc']
-                    desc2 = output2['desc']
-                    
-                    B, D, H, W = desc1.shape
-                    desc1_flat = desc1.flatten(2).transpose(1, 2)  # [B, H*W, D]
-                    desc2_flat = desc2.flatten(2).transpose(1, 2)  # [B, H*W, D]
-                    
-                    # Subsample for efficiency
-                    stride = 8
-                    desc1_sub = desc1_flat[:, ::stride, :]
-                    desc2_sub = desc2_flat[:, ::stride, :]
-                    
-                    # Generate fusion weights (supporting B>1)
-                    alpha_list = []
-                    w_i_list = []
-                    for b in range(B):
-                        alpha_b, w_i_b = model.fusion_transformer(desc1_sub[b:b+1], desc2_sub[b:b+1])
-                        alpha_list.append(alpha_b)
-                        w_i_list.append(w_i_b)
-                    alpha = torch.cat(alpha_list, dim=0)  # [B, 1]
-                    w_i = torch.cat(w_i_list, dim=0)     # [B, N_sub]
-                    
-                    # Store alpha and w_i in outputs for potential reuse
-                    output1['alpha'] = alpha
-                    output1['correspondence_weights'] = w_i
-                    output2['alpha'] = alpha
-                    output2['correspondence_weights'] = w_i
-                    
-                    # Run enhanced RANSAC if we have valid correspondences
-                    if num_valid_pairs > 50:  # Only if we have enough correspondences
-                        T_reg = output1['pose']  # [B, 4, 4]
-                        
-                        # Use sampled points for RANSAC (supporting B>1)
-                        try:
-                            # Check if we have the required variables from descriptor loss computation
-                            if 'pts_anchor' in locals() and 'coords_uv2' in locals():
-                                # Limit points for efficiency
-                                max_pts = min(100, pts_anchor.shape[1])
-                                pts_anchor_limited = pts_anchor[:, :max_pts]  # [B, max_pts, 3]
-                                coords_uv2_limited = coords_uv2[:, :max_pts]  # [B, max_pts, 2]
-                                w_i_limited = w_i[:, :min(max_pts, w_i.shape[1])]  # [B, max_pts]
-                                
-                                # Expand w_i if needed
-                                if w_i_limited.shape[1] < max_pts:
-                                    # Pad with mean weight
-                                    pad_size = max_pts - w_i_limited.shape[1]
-                                    pad_weight = w_i_limited.mean(dim=1, keepdim=True).expand(-1, pad_size)
-                                    w_i_limited = torch.cat([w_i_limited, pad_weight], dim=1)
-                                
-                                T_solver, inliers = enhanced_ransac(
-                                    pts_anchor_limited,  # [B, N, 3]
-                                    coords_uv2_limited,  # [B, N, 2]
-                                    w_i_limited,         # [B, N]
-                                    T_reg,               # [B, 4, 4]
-                                    intrinsics1,         # [B, 3, 3]
-                                    num_iterations=50,
-                                    threshold=2.0
-                                )
-                                
-                                # Compute pose consistency loss
-                                pose_consistency_loss = F.mse_loss(T_solver, T_reg) * 0.1
-                                
-                                debug_print(f"  Pose consistency loss: {pose_consistency_loss:.4f}")
-                                debug_print(f"  RANSAC inliers (avg): {inliers.float().mean().item():.2f}")
-                                debug_print(f"  Alpha values: mean={alpha.mean().item():.3f}, std={alpha.std().item():.3f}")
-                                
-                            else:
-                                debug_print(f"  RANSAC skipped: pts_anchor/coords_uv2 not available")
-                            
-                        except Exception as e:
-                            debug_print(f"  RANSAC failed: {e}")
-                            
+                # Reuse fusion outputs from model.forward to avoid a second FusionTransformer call.
+                alpha = output1.get('fusion_alpha', None)
+                w_i = output1.get('correspondence_weights', None)
+
+                if alpha is None or w_i is None:
+                    debug_print("  Pose consistency skipped: missing fusion outputs from model forward")
+                elif num_valid_pairs > 50:  # Only if we have enough correspondences
+                    T_reg = output1['pose']  # [B, 4, 4]
+
+                    # Use sampled points for RANSAC (supporting B>1)
+                    try:
+                        # Check if we have the required variables from descriptor loss computation
+                        if 'pts_anchor' in locals() and 'coords_uv2' in locals():
+                            # Limit points for efficiency
+                            max_pts = min(100, pts_anchor.shape[1])
+                            pts_anchor_limited = pts_anchor[:, :max_pts]  # [B, max_pts, 3]
+                            coords_uv2_limited = coords_uv2[:, :max_pts]  # [B, max_pts, 2]
+                            w_i_limited = w_i[:, :min(max_pts, w_i.shape[1])]  # [B, max_pts]
+
+                            # Expand w_i if needed
+                            if w_i_limited.shape[1] < max_pts:
+                                # Pad with mean weight
+                                pad_size = max_pts - w_i_limited.shape[1]
+                                pad_weight = w_i_limited.mean(dim=1, keepdim=True).expand(-1, pad_size)
+                                w_i_limited = torch.cat([w_i_limited, pad_weight], dim=1)
+
+                            T_solver, inliers = enhanced_ransac(
+                                pts_anchor_limited,  # [B, N, 3]
+                                coords_uv2_limited,  # [B, N, 2]
+                                w_i_limited,         # [B, N]
+                                T_reg,               # [B, 4, 4]
+                                intrinsics1,         # [B, 3, 3]
+                                num_iterations=50,
+                                threshold=2.0
+                            )
+
+                            # Compute pose consistency loss
+                            pose_consistency_loss = F.mse_loss(T_solver, T_reg) * 0.1
+
+                            debug_print(f"  Pose consistency loss: {pose_consistency_loss:.4f}")
+                            debug_print(f"  RANSAC inliers (avg): {inliers.float().mean().item():.2f}")
+                            debug_print(f"  Alpha values: mean={alpha.mean().item():.3f}, std={alpha.std().item():.3f}")
+
+                        else:
+                            debug_print(f"  RANSAC skipped: pts_anchor/coords_uv2 not available")
+
+                    except Exception as e:
+                        debug_print(f"  RANSAC failed: {e}")
+                else:
+                    debug_print(f"  Pose consistency skipped: num_valid_pairs={num_valid_pairs} <= 50")
+
             except Exception as e:
                 debug_print(f"  Auxiliary loss computation failed: {e}")
         

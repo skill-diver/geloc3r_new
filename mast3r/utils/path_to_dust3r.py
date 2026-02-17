@@ -8,7 +8,7 @@
 import sys
 import os.path as path
 HERE_PATH = path.normpath(path.dirname(__file__))
-DUSt3R_REPO_PATH = path.normpath(path.join('/home/jingxing/reloc3r_FAR'))
+DUSt3R_REPO_PATH = path.normpath(path.join('/home/jingxing/reloc3r_FAR_onlyworkonscannet'))
 DUSt3R_LIB_PATH = path.join(DUSt3R_REPO_PATH, 'dust3r')
 #print("The path is:")
 #print(DUSt3R_LIB_PATH)

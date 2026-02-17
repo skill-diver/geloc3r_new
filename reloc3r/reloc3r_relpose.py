@@ -1125,8 +1125,8 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
             B, H, W, D = desc1.shape
             
             # 将描述子转换为序列格式用于FusionTransformer
-            desc1_flat = desc1.view(B, H*W, D)  # [B, N, D]
-            desc2_flat = desc2.view(B, H*W, D)  # [B, N, D]
+            desc1_flat = desc1.reshape(B, H * W, D)  # [B, N, D]
+            desc2_flat = desc2.reshape(B, H * W, D)  # [B, N, D]
             
             # 为了效率，使用下采样（每4个点取1个）
             stride = 4
@@ -1329,7 +1329,6 @@ def inference_relpose(batch, model, device, use_amp=False):
         _, pose2 = model(view1, view2)
     pose2to1 = pose2["pose"]
     return pose2to1
-
 
 
 

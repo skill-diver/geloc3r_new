@@ -190,7 +190,7 @@ from reloc3r.datasets.base.base_stereo_view_dataset import BaseStereoViewDataset
 from reloc3r.utils.image import imread_cv2
 import cv2
 
-DATA_ROOT = '/home/jingxing/data/scannetpp_processed'   
+DATA_ROOT = '/data1/dataset/data/scannetpp_processed'   
 
 MIN_VALID_DEPTH = 0.1  # 10cm
 MAX_VALID_DEPTH = 10.0  # 10m
