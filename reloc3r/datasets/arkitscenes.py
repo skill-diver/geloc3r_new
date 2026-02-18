@@ -5,7 +5,7 @@ from reloc3r.datasets.base.base_stereo_view_dataset import BaseStereoViewDataset
 from reloc3r.utils.image import imread_cv2
 import cv2
 
-DATA_ROOT = "/cis/home/cpeng/dust3r/data/arkitscenes_processed" 
+DATA_ROOT = "/data1/dataset/arkitscenes_processed" 
 
 
 class ARKitScenes(BaseStereoViewDataset):
@@ -67,4 +67,3 @@ class ARKitScenes(BaseStereoViewDataset):
             ))
 
         return views
-

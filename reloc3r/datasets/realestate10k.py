@@ -11,7 +11,7 @@ from reloc3r.utils.image import imread_cv2, cv2
 from pdb import set_trace as bb
 
 
-DATA_ROOT = './data/realestate10k_processed' 
+DATA_ROOT = '/data1/dataset/realestate10k_processed' 
 
 
 class RealEstate(BaseStereoViewDataset):
@@ -45,8 +45,8 @@ class RealEstate(BaseStereoViewDataset):
             intrinsics = K.astype(np.float32)
             camera_pose = pose.astype(np.float32)  # w2c
 
-            rgb_image, intrinsics = self._crop_resize_if_necessary(
-                input_rgb_image, intrinsics, resolution, rng=rng, info=impath)
+            rgb_image, _, intrinsics = self._crop_resize_if_necessary(
+                input_rgb_image, None, intrinsics, resolution, rng=rng, info=impath)
 
             views.append(dict(
             img=rgb_image,
@@ -57,4 +57,3 @@ class RealEstate(BaseStereoViewDataset):
             instance=scene))
 
         return views
-

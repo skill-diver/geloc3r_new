@@ -10,7 +10,7 @@ from reloc3r.utils.image import imread_cv2
 import random
 
 
-DATA_ROOT = "/cis/home/cpeng/dust3r/data/co3d_processed"  
+DATA_ROOT = "/data1/dataset/co3d_processed"  
 
 
 class Co3d(BaseStereoViewDataset):
@@ -135,4 +135,3 @@ class Co3d(BaseStereoViewDataset):
                 instance=osp.split(impath)[1],
             ))
         return views
-

@@ -12,7 +12,7 @@ import numpy as np
 from reloc3r.datasets.base.base_stereo_view_dataset import BaseStereoViewDataset
 from reloc3r.utils.image import imread_cv2
 
-Data_ROOT = "/cis/home/cpeng/dust3r/data/static_3d_dataset_processed" 
+Data_ROOT = "/data1/dataset/static_3d_dataset_processed" 
 
 class StaticThings3D (BaseStereoViewDataset):
     """ Dataset of indoor scenes, 5 images each time
@@ -68,5 +68,4 @@ class StaticThings3D (BaseStereoViewDataset):
                 instance = cam+'_'+img))
 
         return views
-
 

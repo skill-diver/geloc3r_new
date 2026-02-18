@@ -5,7 +5,7 @@ from reloc3r.datasets.base.base_stereo_view_dataset import BaseStereoViewDataset
 from reloc3r.utils.image import imread_cv2
 
 
-DATA_ROOT = "/cis/home/cpeng/dust3r/data/megadepth_dataset_processed" 
+DATA_ROOT = "/data1/dataset/megadepth_dataset_processed" 
 
 
 class MegaDepth(BaseStereoViewDataset):
@@ -90,4 +90,3 @@ class MegaDepth(BaseStereoViewDataset):
                 instance=img))
 
         return views
-

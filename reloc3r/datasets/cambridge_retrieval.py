@@ -7,7 +7,7 @@ import os
 # from tqdm import tqdm
 
 
-DATA_ROOT = './data/cambridge'
+DATA_ROOT = '/data1/dataset/cambridge'
 
 
 stat_Cambridge = {
@@ -49,9 +49,9 @@ stat_Cambridge = {
         }
     },
 }
-mask_gt_db_cam = 'seq{}_frame{:05d}_pose-db.txt'
-mask_q2d_cam = 'seq{}_frame{:05d}_pose-q2d.txt'
-mask_gt_q_cam = 'seq{}_frame{:05d}_pose-gt.txt'
+mask_gt_db_cam_Cambridge = 'seq{}_frame{:05d}_pose-db.txt'
+mask_q2d_cam_Cambridge = 'seq{}_frame{:05d}_pose-q2d.txt'
+mask_gt_q_cam_Cambridge = 'seq{}_frame{:05d}_pose-gt.txt'
 
 
 def read_frames_of_the_split(file_path): 
@@ -88,4 +88,3 @@ class CambridgeRetrieval:
         data['image'] = torch.Tensor(color).permute(2,0,1)[None].to(device)
         data['image'] = (data['image'] - data['image'].min()) / (data['image'].max() - data['image'].min())
         return data
-

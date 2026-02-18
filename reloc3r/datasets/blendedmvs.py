@@ -6,7 +6,7 @@ from reloc3r.utils.image import imread_cv2
 
 
 
-DATA_ROOT = "/cis/home/cpeng/dust3r/data/blendedmvs_processed" 
+DATA_ROOT = "/data1/dataset/blendedmvs_processed" 
 
 
 class BlendedMVS (BaseStereoViewDataset):
@@ -68,4 +68,3 @@ class BlendedMVS (BaseStereoViewDataset):
                 instance=impath))
 
         return views
-

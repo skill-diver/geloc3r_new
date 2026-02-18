@@ -13,7 +13,7 @@ import imagesize
 from reloc3r.image_retrieval.topk_retrieval import PREPROCESS_FOLDER, DB_DESCS_FILE_MASK, PAIR_INFO_FILE_MASK
 
 
-DATA_ROOT = './data/cambridge'
+DATA_ROOT = '/data1/dataset/cambridge'
 
 
 def label_to_str(label):
@@ -136,7 +136,8 @@ class CambridgeRelpose(BaseStereoViewDataset):
             intrinsics = self.params_dict[view_path]['intrinsics'].astype(np.float32)  
             pose = self.params_dict[view_path]['pose_c2w'].astype(np.float32)  
 
-            color_image, intrinsics = self._crop_resize_if_necessary(color_image, 
+            color_image, _, intrinsics = self._crop_resize_if_necessary(color_image, 
+                                                                     None,
                                                                      copy.deepcopy(intrinsics), 
                                                                      resolution, 
                                                                      rng=rng)
@@ -150,4 +151,3 @@ class CambridgeRelpose(BaseStereoViewDataset):
                 instance = view_idx_splits[-1],
                 ))
         return views
-

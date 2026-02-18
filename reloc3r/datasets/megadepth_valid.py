@@ -5,7 +5,7 @@ from reloc3r.datasets.base.base_stereo_view_dataset import BaseStereoViewDataset
 from reloc3r.utils.image import imread_cv2
 import h5py
 
-DATA_ROOT='./data/megadepth1500' 
+DATA_ROOT='/data1/dataset/megadepth1500' 
 
 class MegaDepth_valid(BaseStereoViewDataset):
     def __init__(self, *args, **kwargs):
@@ -35,8 +35,10 @@ class MegaDepth_valid(BaseStereoViewDataset):
             intrinsics = np.float32(self.metadata[view_idx].item()['intrinsic'])
             camera_pose = np.linalg.inv(np.float32(self.metadata[view_idx].item()['pose']))
 
-            image, intrinsics = self._crop_resize_if_necessary(
-                input_rgb_image, intrinsics, resolution, rng=rng, info=(self.ROOT, view_idx))
+            # image, intrinsics = self._crop_resize_if_necessary(
+            #     input_rgb_image, intrinsics, resolution, rng=rng, info=(self.ROOT, view_idx))
+            image, _, intrinsics = self._crop_resize_if_necessary(
+                input_rgb_image, None, intrinsics, resolution, rng=rng, info=(self.ROOT, view_idx))
             
             views.append(dict(
                 img=image,

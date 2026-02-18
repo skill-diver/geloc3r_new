@@ -12,7 +12,7 @@ import numpy as np
 from reloc3r.datasets.base.base_stereo_view_dataset import BaseStereoViewDataset
 from reloc3r.utils.image import imread_cv2
 
-Data_ROOT = "/cis/home/cpeng/dust3r/data/waymo_training_dataset_processed" 
+Data_ROOT = "/data1/dataset/waymo_training_dataset_processed" 
 
 class Waymo (BaseStereoViewDataset):
     """ Dataset of outdoor street scenes, 5 images each time
@@ -65,5 +65,4 @@ class Waymo (BaseStereoViewDataset):
                 instance=impath))
 
         return views
-
 
