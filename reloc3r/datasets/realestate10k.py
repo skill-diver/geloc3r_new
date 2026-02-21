@@ -48,8 +48,17 @@ class RealEstate(BaseStereoViewDataset):
             rgb_image, _, intrinsics = self._crop_resize_if_necessary(
                 input_rgb_image, None, intrinsics, resolution, rng=rng, info=impath)
 
+            # Keep dict keys consistent across mixed datasets so default_collate does not fail.
+            # RealEstate has no depth supervision; this placeholder is ignored by pose-only logic.
+            if isinstance(rgb_image, np.ndarray):
+                h, w = rgb_image.shape[:2]
+            else:
+                w, h = rgb_image.size
+            depthmap_placeholder = np.zeros((h, w), dtype=np.float32)
+
             views.append(dict(
             img=rgb_image,
+            depthmap=depthmap_placeholder,
             camera_pose=np.linalg.inv(camera_pose),  # cam2world
             camera_intrinsics=intrinsics,
             dataset='realestate',

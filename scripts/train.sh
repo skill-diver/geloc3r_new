@@ -9,7 +9,7 @@ NCCL_P2P_DISABLE=0
 # export NCCL_DEBUG_SUBSYS=ALL habitate miss files
 #+ 50_000 @ WildRGBD(split='train', resolution=[(512, 384), (512, 336), (512, 288), (512, 256), (512, 160)], transform=ColorJitter)" \
 
-CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --nproc_per_node=4 train.py \
+CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 torchrun --nproc_per_node=6 train.py \
     --train_dataset "50_000 @ Co3d(split='train', resolution=[(512, 384), (512, 336), (512, 288), (512, 256), (512, 160)], transform=ColorJitter) \
                    + 50_000 @ ScanNetpp(split='train', resolution=[(512, 384), (512, 336), (512, 288), (512, 256), (512, 160)], transform=ColorJitter) \
                    + 50_000 @ ARKitScenes(split='train', resolution=[(512, 384), (512, 336), (512, 288), (512, 256), (512, 160)], transform=ColorJitter) \
@@ -21,12 +21,12 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --nproc_per_node=4 train.py \
                    + 50_000 @ RealEstate(split='train', resolution=[(512, 384), (512, 336), (512, 288), (512, 256), (512, 160)], transform=ColorJitter) \
                    + 50_000 @ Habitat(800000, split='train', resolution=[(512, 384), (512, 336), (512, 288), (512, 256), (512, 160)], transform=ColorJitter)" \
     --model "Reloc3rRelpose(img_size=512)" \
-    --pretrained "/home/jingxing/reloc3r_FAR_fullscale/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth" \
-    --reloc3r_pretrained "/home/jingxing/reloc3r_FAR_fullscale/Reloc3r-512.pth" \
-    --lr 1e-5 --min_lr 1e-7 --warmup_epochs 5 --epochs 200 --batch_size 6  --accum_iter 1 \
+    --pretrained "/home/jingxing/reloc3r_FAR_fullscale/reloc3r_FAR/checkpoints/_full-scale_reloc3r_FAR_mixload_mast3rckpt/checkpoint-93.pth" \
+    --lr 3e-6 --min_lr 1e-7 --warmup_epochs 2 --epochs 40 --batch_size 4  --accum_iter 1 \
     --save_freq 1 --keep_freq 1 --eval_freq 200 \
     --freeze_encoder \
-    --num_workers 4 \
-    --output_dir "checkpoints/_full-scale_reloc3r_FAR_mixload_10datasets" \
+    --num_workers 6 \
+    --output_dir "checkpoints/_full-scale_reloc3r_FAR_mixload_10datasets_ft_from93_v1" \
+    --quick_eval_fraction 0.1 \
+    --quick_eval_dir "checkpoints/_full-scale_reloc3r_FAR_mixload_10datasets_ft_from93_v1_quickeval" \
     --amp 1
-

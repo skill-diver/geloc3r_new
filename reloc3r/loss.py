@@ -37,6 +37,24 @@ def debug_print(msg, force=False):
     if DEBUG_MODE or force:
         print(msg)
 
+
+def _normalize_dataset_names(dataset_field):
+    """Return dataset names as a list of lowercase strings."""
+    if dataset_field is None:
+        return []
+    if isinstance(dataset_field, str):
+        return [dataset_field.lower()]
+    if isinstance(dataset_field, (list, tuple)):
+        return [str(name).lower() for name in dataset_field]
+    return []
+
+
+def _is_realestate_batch(view_batch_dict):
+    dataset_names = _normalize_dataset_names(view_batch_dict.get('dataset', None))
+    if not dataset_names:
+        return False
+    return all('realestate' in name for name in dataset_names)
+
 def check_pose_sanity(pose, max_translation=10.0, ortho_threshold=0.01):
     """
     检查位姿矩阵的合理性
@@ -652,11 +670,11 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                     view_batch_dict[name] = view_batch_dict[name].to(device, non_blocking=True)
 
     # --- Model Forward ---
-    with torch.cuda.amp.autocast(enabled=bool(use_amp)):
+    with torch.amp.autocast('cuda', enabled=bool(use_amp)):
         output1, output2 = model(view1, view2)
 
     # --- Loss Calculation ---
-    with torch.cuda.amp.autocast(enabled=False):
+    with torch.amp.autocast('cuda', enabled=False):
         pose_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
         pose_loss_details = {}
         desc_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
@@ -675,11 +693,14 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
 
         # Get batch size
         B = output1['pose'].shape[0]
+        is_realestate_batch = _is_realestate_batch(view1) or _is_realestate_batch(view2)
 
         # Basic pose validation
         debug_print("\n=== POSE DEFINITION CHECK ===")
         debug_print(f"output1['pose'] shape: {output1['pose'].shape}")
         debug_print(f"output2['pose'] shape: {output2['pose'].shape}")
+        if is_realestate_batch:
+            debug_print("RealEstate batch detected: using pose-only supervision.")
 
         identity_check = output1['pose'] @ output2['pose']
         debug_print(f"Should be close to identity? Error: {(identity_check - torch.eye(4, device=identity_check.device)).abs().max():.4f}")
@@ -718,7 +739,7 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
             pose_loss_details = {}
 
         # Calculate Cycle Consistency Loss
-        if 'pose' in output1 and 'pose' in output2:
+        if not is_realestate_batch and 'pose' in output1 and 'pose' in output2:
             cycle_loss = add_cycle_consistency_loss(output1, output2, weight=0.1)
             if not torch.isfinite(cycle_loss):
                 cycle_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
@@ -728,7 +749,8 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                            isinstance(output2, dict) and 'desc' in output2 and output2['desc'] is not None and
                            'camera_intrinsics' in view1 and view1['camera_intrinsics'] is not None and
                            'depthmap' in view1 and view1['depthmap'] is not None and
-                           'camera_intrinsics' in view2 and view2['camera_intrinsics'] is not None)
+                           'camera_intrinsics' in view2 and view2['camera_intrinsics'] is not None and
+                           not is_realestate_batch)
 
         if desc_prereqs_ok:
             # Extract descriptors
@@ -1104,7 +1126,7 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         scale_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
         
         # Pose Consistency Loss (T_reg vs T_solver)
-        if output1 is not None and output2 is not None and hasattr(model, 'fusion_transformer'):
+        if (not is_realestate_batch) and output1 is not None and output2 is not None and hasattr(model, 'fusion_transformer'):
             try:
                 # Reuse fusion outputs from model.forward to avoid a second FusionTransformer call.
                 alpha = output1.get('fusion_alpha', None)
@@ -1161,7 +1183,7 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                 debug_print(f"  Auxiliary loss computation failed: {e}")
         
         # Scale Loss (if scale prediction is available)
-        if output1 is not None and 'scale' in output1:
+        if (not is_realestate_batch) and output1 is not None and 'scale' in output1:
             try:
                 predicted_scale = output1['scale']  # [B, 1]
                 # Compute ground truth scale
@@ -1196,18 +1218,30 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                 debug_print(f"  Scale loss computation failed: {e}")
 
         # Calculate FAR Loss
-        far_loss, far_details = compute_far_loss(output1, output2, device)
+        if is_realestate_batch:
+            far_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
+            far_details = {}
+        else:
+            far_loss, far_details = compute_far_loss(output1, output2, device)
         
         # Combine losses with weight scheduling
-        weight_desc = 0.1  # Start with small weight
-        weight_cycle = 0  # Disable for now
-        weight_consistency = 0.05  # Weight for pose consistency
-        weight_scale = 0.02  # Weight for scale loss
-        weight_far = 0.02  # Weight for FAR loss
+        if is_realestate_batch:
+            weight_desc = 0.0
+            weight_cycle = 0.0
+            weight_consistency = 0.0
+            weight_scale = 0.0
+            weight_far = 0.0
+            weight_pose = 1.0
+        else:
+            weight_desc = 0.1  # Start with small weight
+            weight_cycle = 0  # Disable for now
+            weight_consistency = 0.05  # Weight for pose consistency
+            weight_scale = 0.02  # Weight for scale loss
+            weight_far = 0.02  # Weight for FAR loss
 
-        # Normalize weights to ensure they sum to reasonable values
-        total_aux_weight = weight_desc + weight_cycle + weight_consistency + weight_scale + weight_far
-        weight_pose = max(0.1, 1.0 - total_aux_weight)  # Ensure pose weight is at least 0.1
+            # Normalize weights to ensure they sum to reasonable values
+            total_aux_weight = weight_desc + weight_cycle + weight_consistency + weight_scale + weight_far
+            weight_pose = max(0.1, 1.0 - total_aux_weight)  # Ensure pose weight is at least 0.1
         
         total_loss = weight_pose * pose_loss + \
                      weight_desc * desc_loss + \
@@ -1227,6 +1261,7 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         loss_details['far_loss'] = far_loss.item()
         # Add FAR detailed metrics
         loss_details.update(far_details)
+        loss_details['is_realestate_batch'] = float(is_realestate_batch)
         loss_details['num_valid_pairs'] = float(num_valid_pairs)
         if 'pose_loss' not in loss_details and isinstance(pose_loss, torch.Tensor):
             loss_details['pose_loss'] = pose_loss.item()

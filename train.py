@@ -515,6 +515,10 @@ def get_args_parser():
                         type=int, help='frequence (number of epochs) to save checkpoint in checkpoint-%d.pth')
     parser.add_argument('--print_freq', default=20, 
                         type=int, help='frequence (number of iterations) to print infos while training')
+    parser.add_argument('--quick_eval_fraction', default=0.0,
+                        type=float, help='if >0, save periodic quick-eval checkpoints every this epoch fraction (e.g. 0.1)')
+    parser.add_argument('--quick_eval_dir', default='',
+                        type=str, help='directory for quick-eval checkpoints (default: <output_dir>/quick_eval)')
 
     parser.add_argument('--freeze_encoder', action="store_true", help='freeze encoder')
     
@@ -532,6 +536,13 @@ def main(args):
     print("output_dir: "+args.output_dir)
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+
+    if args.quick_eval_fraction:
+        if not (0.0 < args.quick_eval_fraction <= 1.0):
+            raise ValueError(f"--quick_eval_fraction must be in (0, 1], got {args.quick_eval_fraction}")
+        if not args.quick_eval_dir:
+            args.quick_eval_dir = os.path.join(args.output_dir, 'quick_eval')
+        Path(args.quick_eval_dir).mkdir(parents=True, exist_ok=True)
 
     # auto resume
     last_ckpt_fname = os.path.join(args.output_dir, f'checkpoint-last.pth')
@@ -628,6 +639,20 @@ def main(args):
         misc.save_model(args=args, model_without_ddp=model_without_ddp, optimizer=optimizer,
                         loss_scaler=loss_scaler, epoch=epoch, fname=fname, best_so_far=best_so_far)
 
+    def save_quick_eval_model(epoch, step, epoch_fraction):
+        if not args.quick_eval_fraction:
+            return
+        checkpoint_path = Path(args.quick_eval_dir) / f'checkpoint-e{epoch:04d}-s{step:06d}.pth'
+        to_save = {
+            'model': model_without_ddp.state_dict(),
+            'args': args,
+            'epoch': epoch,
+            'step_in_epoch': step,
+            'epoch_fraction': epoch_fraction,
+        }
+        print(f'>> Saving quick-eval model to {checkpoint_path} ...')
+        misc.save_on_master(to_save, checkpoint_path)
+
     best_so_far = misc.load_model(args=args, model_without_ddp=model_without_ddp,
                                   optimizer=optimizer, loss_scaler=loss_scaler)
 
@@ -677,7 +702,9 @@ def main(args):
             model, train_criterion, data_loader_train,
             optimizer, device, epoch, loss_scaler,
             log_writer=log_writer,
-            args=args)
+            args=args,
+            quick_eval_fraction=args.quick_eval_fraction,
+            quick_eval_callback=save_quick_eval_model)
 
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
@@ -1100,7 +1127,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Sized, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler,
                     args,
-                    log_writer=None):
+                    log_writer=None,
+                    quick_eval_fraction=0.0,
+                    quick_eval_callback=None):
     assert torch.backends.cuda.matmul.allow_tf32 == True
 
     model.train(True)
@@ -1116,6 +1145,16 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         data_loader.dataset.set_epoch(epoch)
     if hasattr(data_loader, 'sampler') and hasattr(data_loader.sampler, 'set_epoch'):
         data_loader.sampler.set_epoch(epoch)
+
+    quick_eval_steps = []
+    quick_eval_idx = 0
+    if quick_eval_callback is not None and quick_eval_fraction:
+        quick_eval_step = max(1, int(round(len(data_loader) * float(quick_eval_fraction))))
+        quick_eval_steps = list(range(quick_eval_step, len(data_loader) + 1, quick_eval_step))
+        if quick_eval_steps[-1] != len(data_loader):
+            quick_eval_steps.append(len(data_loader))
+        if misc.is_main_process():
+            print(f"[Quick Eval] epoch={epoch}, save at steps {quick_eval_steps[:10]}{'...' if len(quick_eval_steps) > 10 else ''}")
 
     optimizer.zero_grad()
 
@@ -1148,6 +1187,11 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         metric_logger.update(epoch=epoch_f)
         metric_logger.update(lr=lr)
         metric_logger.update(loss=loss_value, **loss_details)
+
+        if quick_eval_idx < len(quick_eval_steps) and (data_iter_step + 1) == quick_eval_steps[quick_eval_idx]:
+            epoch_fraction = epoch + (data_iter_step + 1) / len(data_loader)
+            quick_eval_callback(epoch, data_iter_step + 1, epoch_fraction)
+            quick_eval_idx += 1
 
         if (data_iter_step + 1) % accum_iter == 0 and ((data_iter_step + 1) % (accum_iter * args.print_freq)) == 0:
             loss_value_reduce = misc.all_reduce_mean(loss_value)  # MUST BE EXECUTED BY ALL NODES

@@ -1013,7 +1013,7 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         dec1_float = [tok.float() for tok in dec1]
         dec2_float = [tok.float() for tok in dec2]
 
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.amp.autocast('cuda', enabled=False):
             pose1 = self._downstream_head([tok.float() for tok in dec1], shape1)  
             pose2 = self._downstream_head([tok.float() for tok in dec2], shape2)  # relative camera pose from 2 to 1.
 
@@ -1325,10 +1325,9 @@ def inference_relpose(batch, model, device, use_amp=False):
             view[name] = view[name].to(device, non_blocking=True)
     # forward. 
     view1, view2 = batch
-    with torch.cuda.amp.autocast(enabled=bool(use_amp)):
+    with torch.amp.autocast('cuda', enabled=bool(use_amp)):
         _, pose2 = model(view1, view2)
     pose2to1 = pose2["pose"]
     return pose2to1
-
 
 
