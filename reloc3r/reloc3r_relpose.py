@@ -1140,10 +1140,13 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         #print("=== END MODEL OUTPUT CHECK ===\n")
 
         # ===== FAR-inspired Pose Fusion =====
-        # DESC_ONLY 测试模式下跳过 FusionTransformer —— 它的输出只喂 far_loss(权重0),纯浪费算力
-        # (~49k token 的 O(N^2) 自注意力,是单次前向最大的一块开销)
-        # 推理时也跳过 -> 配合上面 desc head 的 if self.training, 推理路径完全等于 vanilla pose-only.
-        if self.training and os.environ.get("RELOC3R_DESC_ONLY", "0") != "1" and 'desc' in output1 and 'desc' in output2:
+        # DESC_ONLY / PDC / NO_FUSION 任一开关下跳过 FusionTransformer —— 它的输出只喂
+        # far_loss; 当那个 loss 权重为 0 时 FusionTransformer 是纯浪费 (~49k token O(N^2) 自注意力).
+        # 推理时也跳过 -> 配合 desc head 的 if self.training, 推理路径完全等于 vanilla pose-only.
+        _skip_fusion = (os.environ.get("RELOC3R_DESC_ONLY", "0") == "1" or
+                        os.environ.get("RELOC3R_PDC", "0") == "1" or
+                        os.environ.get("RELOC3R_NO_FUSION", "0") == "1")
+        if self.training and not _skip_fusion and 'desc' in output1 and 'desc' in output2:
             # 提取描述子
             desc1 = output1['desc']  # [B, H, W, D]
             desc2 = output2['desc']  # [B, H, W, D]

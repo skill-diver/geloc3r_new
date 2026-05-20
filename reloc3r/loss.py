@@ -27,12 +27,26 @@ DESC_LOSS_TEMPERATURE = 1.0
 # Descriptor loss 形式开关。
 #   "sigmoid": -logsigmoid(sim) on positives only  (旧默认; 结构上 collapse-prone, M3 会逐步爬高)
 #   "infonce": cross-entropy(anchor @ positive.T / τ, identity)  (in-batch negatives, MASt3R/CLIP 标准)
+#   "eq8":     -Σ w_i · sim(d_src, d_proj_via_P_reg)  (Method B; needs fusion_module)
 DESC_LOSS_FORM = os.environ.get("RELOC3R_DESC_LOSS", "sigmoid").lower()
 # InfoNCE 温度 (仅在 DESC_LOSS_FORM='infonce' 时生效). 0.1 是 CLIP/MASt3R 数量级.
 DESC_INFONCE_TAU = float(os.environ.get("RELOC3R_DESC_INFONCE_TAU", "0.1"))
 # InfoNCE N×N logits 上限. valid anchor 数常常 >50k -> 矩阵 OOM. 子采样到这个上限避免炸显存.
 # 4096 -> 64 MB logits, 训练显存可控. 8192 -> 256 MB.
 DESC_INFONCE_MAX_ANCHORS = int(os.environ.get("RELOC3R_DESC_INFONCE_MAX", "4096"))
+
+# FusionTransformer w_i 用法.
+#   "off":              不调用 fusion. RANSAC 用 uniform weights. (current 3-loss default)
+#   "weight_ransac":    w_i 用作 weighted RANSAC sampling. w_i 自己梯度来自 Eq.8 (Method B).
+#   "weight_ransac_bce": 同上, 外加 NLL(w_i, inliers) 监督 w_i (Method C).
+FUSION_MODE = os.environ.get("RELOC3R_FUSION_MODE", "off").lower()
+# Method C 的 NLL 损失权重 (additive to total_loss).
+FUSION_NLL_WEIGHT = float(os.environ.get("RELOC3R_FUSION_NLL_WEIGHT", "0.05"))
+
+# 诊断: 每 N 个 batch 算一次 per-loss 真实梯度 norm (对 pose_head + decoder 上的代表参数).
+# 0 = 关闭. 用 RELOC3R_GRAD_LOG_EVERY=50 之类启用.
+GRAD_LOG_EVERY = int(os.environ.get("RELOC3R_GRAD_LOG_EVERY", "0"))
+_grad_log_step = 0
 
 # ===== CONFIDENCE WEIGHTING CONFIG =====
 USE_CONFIDENCE_WEIGHTING = True   # 主开关：是否使用confidence-based weighting
@@ -47,6 +61,9 @@ TRAIN_RANSAC_CONSISTENCY = os.environ.get("RELOC3R_TRAIN_RANSAC", "1") == "1"
 # descriptor-loss 隔离测试开关：1 -> total_loss 只含 pose + desc
 # (consistency / far / scale / cycle 权重全部置 0)。见 scripts/train_desc_test.sh
 DESC_ONLY_MODE = os.environ.get("RELOC3R_DESC_ONLY", "0") == "1"
+# GeLoc3r 3-loss 模式开关 (pose + desc + consistency, 其它 scale/far/cycle = 0).
+# 与 DESC_ONLY_MODE 互斥 (DESC_ONLY 优先级更高). 见 scripts/train_3loss.sh
+PDC_MODE = os.environ.get("RELOC3R_PDC", "0") == "1"  # pose_desc_consistency
 
 # 描述子区分度监控: 0 = off, N>0 = 每 N 个 loss 调用测一次 M2/M3 gap, 写进 loss_details.
 # M2 = GT 真对应点 cosine sim (positive), M3 = 跨图随机非对应 (negative). 正常 ≈ +0.7.
@@ -150,6 +167,418 @@ def _compute_desc_gap(view1, view2, output1, output2, n_samples=400):
         return None
     m2 = torch.cat(m2_list); m3 = torch.cat(m3_list)
     return float(m2.mean()), float(m3.mean()), int(m2.numel())
+
+
+# ===== GPU RANSAC PnP (DLT-based, fully batched) =====
+# 替代 cv2.solvePnP + np.random.choice 那套 (每次 GPU→CPU→numpy→solve→back, 慢).
+# 全程在 GPU 上做, 利用 torch.linalg.svd 的 batched 加速.
+@torch.no_grad()
+def _batched_gpu_pnp_dlt(pts_3d, pts_2d_norm):
+    """Batched DLT PnP.
+    pts_3d:       (B, N, 3)  3D points in source camera frame
+    pts_2d_norm:  (B, N, 2)  normalized 2D points (already premultiplied by K_inv)
+    Returns:      T (B, 4, 4)  rigid transform (X_target = T[:3,:3] @ X_source + T[:3,3])
+    """
+    B, N, _ = pts_3d.shape
+    device = pts_3d.device
+    X, Y, Z = pts_3d[..., 0:1], pts_3d[..., 1:2], pts_3d[..., 2:3]
+    u, v = pts_2d_norm[..., 0:1], pts_2d_norm[..., 1:2]
+    o, z = torch.ones_like(X), torch.zeros_like(X)
+    # Each correspondence -> 2 linear equations in [R|t] (12 unknowns).
+    row1 = torch.cat([X, Y, Z, o, z, z, z, z, -u * X, -u * Y, -u * Z, -u], dim=-1)
+    row2 = torch.cat([z, z, z, z, X, Y, Z, o, -v * X, -v * Y, -v * Z, -v], dim=-1)
+    A = torch.cat([row1, row2], dim=1)  # (B, 2N, 12)
+    # Solve A @ p = 0 via SVD; smallest right singular vector.
+    _, Sa, Vh = torch.linalg.svd(A, full_matrices=False)  # Vh: (B, 12, 12)
+    p = Vh[:, -1]                       # (B, 12)
+    M = p.reshape(B, 3, 4)
+    R_raw = M[:, :, :3]                 # (B, 3, 3) (proportional to true R)
+    t_raw = M[:, :, 3]                  # (B, 3)
+    # Closest rotation by polar decomposition; enforce det = +1 (avoid reflections).
+    Ur, Sr, VhR = torch.linalg.svd(R_raw)
+    R_orth = Ur @ VhR
+    det_R = torch.det(R_orth)                                            # (B,)
+    flip = torch.where(det_R >= 0,
+                       torch.ones_like(det_R),
+                       -torch.ones_like(det_R))                          # (B,)
+    Ur_corr = Ur.clone()
+    Ur_corr[:, :, -1] = Ur_corr[:, :, -1] * flip.unsqueeze(-1)
+    R_final = Ur_corr @ VhR                                              # det = +1
+    # Scale t by ||R_raw||_F / sqrt(3); R was raw scaled, t was scaled by same factor.
+    scale = (Sr.pow(2).sum(dim=-1) / 3.0).sqrt().clamp(min=1e-6)         # (B,)
+    t_final = t_raw / scale.unsqueeze(-1)
+    T = torch.eye(4, device=device, dtype=pts_3d.dtype).unsqueeze(0).repeat(B, 1, 1)
+    T[:, :3, :3] = R_final
+    T[:, :3, 3] = t_final
+    return T
+
+
+@torch.no_grad()
+def gpu_ransac_pnp(pts_3d, pts_2d, T_reg_fallback, K,
+                   num_iterations=50, threshold=2.0, min_inliers=6,
+                   sample_weights=None):
+    """GPU-only RANSAC PnP. Drop-in replacement for cv2-based enhanced_ransac (single-batch).
+
+    pts_3d:           (N, 3)
+    pts_2d:           (N, 2)   pixel coords in target image
+    T_reg_fallback:   (4, 4)   returned when RANSAC gives < min_inliers
+    K:                (3, 3)   target camera intrinsics
+    sample_weights:   (N,) or None.
+                       If None, uniform random subset sampling.
+                       If given (>=0 each), used as multinomial probs (no replacement within a subset).
+                       This is the hook Methods B/C use to feed FusionTransformer's w_i.
+
+    Returns: T_best (4, 4), inlier_mask (N,) bool.
+    """
+    N = pts_3d.shape[0]
+    device = pts_3d.device
+    if N < 6:
+        return T_reg_fallback, torch.ones(N, dtype=torch.bool, device=device)
+
+    # Normalize 2D points by K^-1 (DLT works in normalized camera coords).
+    K_inv = torch.inverse(K)
+    pts_2d_h = torch.cat([pts_2d, torch.ones(N, 1, device=device)], dim=-1)
+    pts_2d_norm = (K_inv @ pts_2d_h.T).T[:, :2]
+
+    # Sample num_iterations subsets of 6 points each. Two modes:
+    #   - uniform:  argsort(rand)   — every pt equally likely
+    #   - weighted: argsort(rand / w)— low-w pts get rare ranks; equivalent to multinomial sampling
+    if sample_weights is None:
+        rand = torch.rand((num_iterations, N), device=device)
+        sample_idx = rand.argsort(dim=1)[:, :6]                          # (N_iter, 6)
+    else:
+        w = sample_weights.clamp(min=1e-8).to(device)                    # (N,)
+        # Efraimidis–Spirakis: take top-k of rand**(1/w) is equivalent to weighted sampling w/o replacement.
+        # Use the log trick for numerical stability.
+        rand = torch.rand((num_iterations, N), device=device)
+        key = torch.log(rand.clamp(min=1e-12)) / w.unsqueeze(0)          # higher key -> sample first
+        sample_idx = key.argsort(dim=1, descending=True)[:, :6]          # (N_iter, 6)
+    sample_3d = pts_3d[sample_idx]                                        # (N_iter, 6, 3)
+    sample_2d_norm = pts_2d_norm[sample_idx]                              # (N_iter, 6, 2)
+
+    try:
+        T_candidates = _batched_gpu_pnp_dlt(sample_3d, sample_2d_norm)    # (N_iter, 4, 4)
+    except Exception:
+        return T_reg_fallback, torch.ones(N, dtype=torch.bool, device=device)
+
+    # Evaluate every candidate on all N points.
+    pts_3d_h = torch.cat([pts_3d, torch.ones(N, 1, device=device)], dim=-1)  # (N, 4)
+    proj_cam = T_candidates[:, :3, :] @ pts_3d_h.T                        # (N_iter, 3, N)
+    z_cam = proj_cam[:, 2]                                                # (N_iter, N)
+    in_front = z_cam > 0.05
+    proj_pix = K @ proj_cam                                               # (N_iter, 3, N)
+    proj_pix_2d = proj_pix[:, :2] / proj_pix[:, 2:3].clamp(min=1e-6)      # (N_iter, 2, N)
+    err = (proj_pix_2d - pts_2d.T.unsqueeze(0)).norm(dim=1)               # (N_iter, N)
+    inlier_per_iter = (err < threshold) & in_front                        # (N_iter, N) bool
+    inlier_counts = inlier_per_iter.sum(dim=1)                            # (N_iter,)
+
+    best_iter = inlier_counts.argmax()
+    if inlier_counts[best_iter].item() < min_inliers:
+        return T_reg_fallback, torch.ones(N, dtype=torch.bool, device=device)
+    return T_candidates[best_iter], inlier_per_iter[best_iter]
+
+
+# Env switch: 1 = use gpu_ransac_pnp (fast, default), 0 = enhanced_ransac (cv2 CPU fallback)
+USE_GPU_RANSAC = os.environ.get("RELOC3R_USE_GPU_RANSAC", "1") == "1"
+
+
+@torch.no_grad()
+def _descriptor_mutual_nn_match(desc1, desc2, valid_mask1, max_anchors=400):
+    """描述子 mutual NN 匹配 (Approach 2 的对应生成).
+
+    desc1, desc2: (B, D, H, W) L2 normalized
+    valid_mask1:  (B, H, W) bool — view1 哪些 pixel 有 GT depth
+    max_anchors:  每张图最多采多少个 anchor (控制 PnP 输入规模)
+
+    Return: per-batch list of (uv1, uv2) integer pixel tensors. None 表示有效对应 < 8.
+    """
+    B, D, H, W = desc1.shape
+    out = []
+    for b in range(B):
+        vi = valid_mask1[b].reshape(-1).nonzero(as_tuple=False).flatten()
+        if vi.numel() < 16:
+            out.append((None, None)); continue
+        if vi.numel() > max_anchors:
+            sel = vi[torch.randperm(vi.numel(), device=desc1.device)[:max_anchors]]
+        else:
+            sel = vi
+        d1 = desc1[b].reshape(D, -1).t()             # (HW, D)
+        d2 = desc2[b].reshape(D, -1).t()             # (HW, D)
+        d1_sub = d1[sel]                              # (M, D)
+        # 1→2 nearest neighbor
+        sim_1to2 = d1_sub @ d2.t()                    # (M, HW)
+        nn_1to2 = sim_1to2.argmax(dim=1)              # (M,)
+        # mutual check: 2→1 nearest neighbor 应该回到 sel
+        sim_2to1 = d2[nn_1to2] @ d1.t()               # (M, HW)
+        nn_2to1 = sim_2to1.argmax(dim=1)              # (M,)
+        mutual = (nn_2to1 == sel)
+        if mutual.sum() < 8:
+            out.append((None, None)); continue
+        # convert flat idx -> (u, v) integer pixel coords
+        uv1 = torch.stack([sel % W, sel // W], dim=-1).float()[mutual]      # (M', 2)
+        uv2 = torch.stack([nn_1to2 % W, nn_1to2 // W], dim=-1).float()[mutual]
+        out.append((uv1, uv2))
+    return out
+
+
+def _rotation_geodesic_error(R_a, R_b):
+    """SO(3) geodesic 距离, 返回 radians. R_a/R_b: (3, 3). 输出 scalar."""
+    cos_ang = (((R_a.t() @ R_b).diagonal().sum() - 1.0) / 2.0).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+    return torch.acos(cos_ang)
+
+
+def _translation_direction_error(t_a, t_b):
+    """平移方向夹角, 返回 radians. t_a/t_b: (3,). 输出 scalar."""
+    eps = 1e-8
+    cos_t = (t_a * t_b).sum() / ((t_a.norm() + eps) * (t_b.norm() + eps))
+    return torch.acos(cos_t.clamp(-1.0 + 1e-6, 1.0 - 1e-6))
+
+
+def compute_geo_consistency_loss(view1, view2, output1, output2,
+                                 fusion_module=None,
+                                 compute_fusion_nll=False,
+                                 ransac_iters=50, ransac_threshold=2.0,
+                                 max_anchors=400):
+    """Approach 2 — GeLoc3r consistency loss via descriptor matching + RANSAC PnP.
+
+    Pipeline:
+      1) MNN match desc1 ↔ desc2  → (uv1, uv2) (描述子决定, 与 P_reg 独立)
+      2) GT depth + K1 反投得 3D 锚点 X1 (depth 是 GT geometry, 不是 GT pose)
+      3) (可选) FusionTransformer(d_src, d_target) → w_i per correspondence
+         若提供 -> weighted RANSAC + 可选 inlier NLL 监督 (Method C 的核心)
+      4) RANSAC PnP(X1, uv2)      → T_solver (no_grad)
+      5) loss_angular = AngularError(R_reg, R_solver) + AngularError(t_reg, t_solver)  (Eq.7)
+      6) (可选) loss_fusion_nll = -log(w_i)[inliers].mean()   (Method C 的 w_i 监督)
+
+    P_solver 完全由网络自己的 descriptor 决定, 与 P_reg 路径独立. consistency 只更新
+    P_reg-side. fusion_module 的梯度来自 fusion_nll (Method C) 或 Eq.8 (Method B, 在另一个函数里).
+    """
+    if 'desc' not in output1 or 'desc' not in output2 or 'depthmap' not in view1:
+        return None, None  # 不可用
+    desc1, desc2 = output1['desc'].detach().float(), output2['desc'].detach().float()
+    if desc1.ndim == 4 and desc1.shape[3] < desc1.shape[1]:
+        desc1 = desc1.permute(0, 3, 1, 2).contiguous()
+        desc2 = desc2.permute(0, 3, 1, 2).contiguous()
+    desc1 = F.normalize(desc1, dim=1)
+    desc2 = F.normalize(desc2, dim=1)
+    B, D, Hd, Wd = desc1.shape
+
+    depth1 = view1['depthmap'].float()
+    if depth1.ndim == 4: depth1 = depth1.squeeze(1)
+    K1 = view1['camera_intrinsics'].float()
+    K2 = view2['camera_intrinsics'].float()
+    Hi, Wi = depth1.shape[-2:]
+    if (Hi, Wi) != (Hd, Wd):
+        depth1_d = F.interpolate(depth1.unsqueeze(1), size=(Hd, Wd), mode='nearest').squeeze(1)
+        K1d = K1.clone(); K1d[:, 0, :] *= Wd / Wi; K1d[:, 1, :] *= Hd / Hi
+        K2d = K2.clone(); K2d[:, 0, :] *= Wd / Wi; K2d[:, 1, :] *= Hd / Hi
+    else:
+        depth1_d, K1d, K2d = depth1, K1, K2
+    valid_d = (depth1_d > MIN_VALID_DEPTH) & (depth1_d < MAX_VALID_DEPTH)
+
+    matches = _descriptor_mutual_nn_match(desc1, desc2, valid_d, max_anchors=max_anchors)
+    T_reg = output2['pose']  # (B, 4, 4) = T_C2_from_C1 (cam1 → cam2)
+
+    rot_losses, trans_losses, sample_inliers = [], [], []
+    fusion_nll_losses, w_i_max_list, w_i_entropy_list = [], [], []
+    device = desc1.device
+    for b in range(B):
+        uv1, uv2 = matches[b]
+        if uv1 is None or uv1.shape[0] < 8: continue
+        u, v = uv1[:, 0].long().clamp(0, Wd - 1), uv1[:, 1].long().clamp(0, Hd - 1)
+        z = depth1_d[b, v, u]
+        ok = (z > MIN_VALID_DEPTH) & (z < MAX_VALID_DEPTH)
+        if ok.sum() < 8: continue
+        u, v, z = u[ok], v[ok], z[ok]
+        uv2_b = uv2[ok]
+        fx, fy = K1d[b, 0, 0], K1d[b, 1, 1]
+        cx, cy = K1d[b, 0, 2], K1d[b, 1, 2]
+        X = (u.float() - cx) / fx * z
+        Y = (v.float() - cy) / fy * z
+        pts_3d = torch.stack([X, Y, z], dim=-1)  # (M, 3) in cam1 frame
+
+        # FusionTransformer on REAL correspondences (Method B/C 路径)
+        # desc1/desc2 已经 detached + normalized; w_i 走 fusion_module 自己的参数梯度
+        w_i = None
+        if fusion_module is not None:
+            u2 = uv2_b[:, 0].long().clamp(0, Wd - 1)
+            v2 = uv2_b[:, 1].long().clamp(0, Hd - 1)
+            d_src = desc1[b, :, v, u].t()         # (M, D)  detached, normalized
+            d_tgt = desc2[b, :, v2, u2].t()       # (M, D)
+            _, w_i = fusion_module(d_src.unsqueeze(0), d_tgt.unsqueeze(0))  # (1,1), (1,M)
+            w_i = w_i.squeeze(0)                  # (M,)  softmax 分布, 求和 = 1
+
+        # RANSAC PnP — P_solver 作为 fixed target, RANSAC 不可导
+        # 若有 w_i, 用作 weighted sampling
+        with torch.no_grad():
+            try:
+                if USE_GPU_RANSAC:
+                    T_solver, inliers = gpu_ransac_pnp(
+                        pts_3d, uv2_b, T_reg[b].detach(), K2d[b],
+                        num_iterations=ransac_iters, threshold=ransac_threshold,
+                        sample_weights=(w_i.detach() if w_i is not None else None))
+                else:
+                    weights_legacy = (w_i.detach() if w_i is not None
+                                      else torch.ones(uv2_b.shape[0], device=device))
+                    T_solver, inliers = enhanced_ransac(
+                        pts_3d, uv2_b, weights_legacy,
+                        T_reg[b].detach(), K2d[b],
+                        num_iterations=ransac_iters, threshold=ransac_threshold)
+                if inliers.sum().item() < 6:
+                    continue
+                T_solver = T_solver.detach()
+            except Exception:
+                continue
+        # Eq.7: AngularError on R + translation direction
+        R_reg, t_reg = T_reg[b, :3, :3], T_reg[b, :3, 3]
+        R_sol, t_sol = T_solver[:3, :3], T_solver[:3, 3]
+        rot_losses.append(_rotation_geodesic_error(R_reg, R_sol))
+        trans_losses.append(_translation_direction_error(t_reg, t_sol))
+        sample_inliers.append(inliers.float().mean().item())
+
+        # Method C: NLL supervision on w_i — 让 w_i 在 RANSAC 选出的 inliers 上给高概率.
+        # softmax 分布的 NLL 等价于 cross-entropy(w_i, uniform over inliers).
+        # 梯度只流到 fusion_module 参数 (inliers 是 detach 的 target).
+        if compute_fusion_nll and w_i is not None and inliers.sum() > 0:
+            inlier_mask_float = inliers.float().detach()
+            nll = -(w_i.clamp(min=1e-8).log() * inlier_mask_float).sum() / inlier_mask_float.sum().clamp(min=1.0)
+            fusion_nll_losses.append(nll)
+            with torch.no_grad():
+                w_i_max_list.append(w_i.max().item())
+                w_i_entropy_list.append(-(w_i.clamp(min=1e-8).log() * w_i).sum().item())
+
+    if not rot_losses:
+        return None, None
+    rot_mean = torch.stack(rot_losses).mean()
+    trans_mean = torch.stack(trans_losses).mean()
+    details = {
+        'consistency_rot_rad': rot_mean.item(),
+        'consistency_trans_rad': trans_mean.item(),
+        'consistency_rot_deg': rot_mean.item() * 180.0 / math.pi,
+        'consistency_trans_deg': trans_mean.item() * 180.0 / math.pi,
+        'consistency_n_samples': len(rot_losses),
+        'consistency_inlier_ratio_mean': float(np.mean(sample_inliers)),
+    }
+    losses = {'angular': rot_mean + trans_mean}
+    if fusion_nll_losses:
+        losses['fusion_nll'] = torch.stack(fusion_nll_losses).mean()
+        details['fusion_nll'] = losses['fusion_nll'].item()
+        details['fusion_w_i_max_mean'] = float(np.mean(w_i_max_list))
+        details['fusion_w_i_entropy_mean'] = float(np.mean(w_i_entropy_list))
+    return losses, details
+
+
+def compute_eq8_desc_loss(view1, view2, output1, output2, fusion_module,
+                          max_anchors=400):
+    """Method B — GeLoc3r Eq.8 descriptor loss.
+
+      ℒ_desc(Eq.8) = -Σ_i w_i · sim(d_i^src, d_i^proj)
+        d_i^src  = Descriptor(view1, uv_anchor_i)
+        d_i^proj = Descriptor(view2, Π(K2 · P_reg · unproject(uv_anchor_i, depth1, K1)))
+                   ↑ note projection uses **predicted** pose P_reg
+        w_i      = FusionTransformer(d_src, d_proj)  (softmax over correspondences)
+
+    Gradient flow:
+      - P_reg has grad → updates pose_head + decoder via the projection Π(...)
+      - fusion_module has grad through w_i
+      - desc1/desc2 are detached (heads frozen)
+
+    Note vs Approach 2 consistency:
+      - consistency uses descriptor MNN to pick uv2 (independent of P_reg)
+      - Eq.8 uses P_reg to pick uv2 (DEPENDENT on P_reg → desc loss pulls P_reg)
+    """
+    if 'desc' not in output1 or 'desc' not in output2 or 'depthmap' not in view1:
+        return None, None
+    desc1, desc2 = output1['desc'].detach().float(), output2['desc'].detach().float()
+    if desc1.ndim == 4 and desc1.shape[3] < desc1.shape[1]:
+        desc1 = desc1.permute(0, 3, 1, 2).contiguous()
+        desc2 = desc2.permute(0, 3, 1, 2).contiguous()
+    desc1 = F.normalize(desc1, dim=1)
+    desc2 = F.normalize(desc2, dim=1)
+    B, D, Hd, Wd = desc1.shape
+
+    depth1 = view1['depthmap'].float()
+    if depth1.ndim == 4: depth1 = depth1.squeeze(1)
+    K1 = view1['camera_intrinsics'].float()
+    K2 = view2['camera_intrinsics'].float()
+    Hi, Wi = depth1.shape[-2:]
+    if (Hi, Wi) != (Hd, Wd):
+        depth1_d = F.interpolate(depth1.unsqueeze(1), size=(Hd, Wd), mode='nearest').squeeze(1)
+        K1d = K1.clone(); K1d[:, 0, :] *= Wd / Wi; K1d[:, 1, :] *= Hd / Hi
+        K2d = K2.clone(); K2d[:, 0, :] *= Wd / Wi; K2d[:, 1, :] *= Hd / Hi
+    else:
+        depth1_d, K1d, K2d = depth1, K1, K2
+    valid_d = (depth1_d > MIN_VALID_DEPTH) & (depth1_d < MAX_VALID_DEPTH)
+
+    P_reg = output2['pose']  # (B, 4, 4) = T_C2_from_C1, has gradient
+    losses, n_valid_total, w_max_list = [], 0, []
+    device = desc1.device
+
+    for b in range(B):
+        vi = valid_d[b].reshape(-1).nonzero(as_tuple=False).flatten()
+        if vi.numel() < 16: continue
+        sel = vi[torch.randperm(vi.numel(), device=device)[:max_anchors]]
+        u_anc = sel % Wd; v_anc = sel // Wd
+        z = depth1_d[b, v_anc, u_anc]
+        fx, fy = K1d[b, 0, 0], K1d[b, 1, 1]
+        cx, cy = K1d[b, 0, 2], K1d[b, 1, 2]
+        X = (u_anc.float() - cx) / fx * z
+        Y = (v_anc.float() - cy) / fy * z
+        pts_3d = torch.stack([X, Y, z], dim=-1)  # (M, 3) cam1
+
+        # Project via P_reg (gradient flows through P_reg into pose_head + decoder)
+        pts_3d_h = torch.cat([pts_3d, torch.ones(pts_3d.shape[0], 1, device=device)], dim=-1)
+        pts_cam2 = (P_reg[b, :3, :] @ pts_3d_h.T).T  # (M, 3)
+        proj_pix_h = (K2d[b] @ pts_cam2.T).T          # (M, 3)
+        proj_uv = proj_pix_h[:, :2] / proj_pix_h[:, 2:3].clamp(min=1e-6)
+
+        in_img = ((proj_uv[:, 0] >= 0) & (proj_uv[:, 0] <= Wd - 1) &
+                  (proj_uv[:, 1] >= 0) & (proj_uv[:, 1] <= Hd - 1))
+        in_front = pts_cam2[:, 2] > 0.05
+        good = in_img & in_front
+        if good.sum() < 8: continue
+
+        proj_uv_g = proj_uv[good]
+        sel_g = sel[good]
+        u_g, v_g = sel_g % Wd, sel_g // Wd
+
+        # d_src at anchor pixels (cam1, integer indexing — no grad needed on this side)
+        d_src = desc1[b, :, v_g, u_g].t()  # (M, D)
+
+        # d_proj at projected pixels (cam2) via differentiable bilinear sampling
+        # grid_sample: normalized coords in [-1, 1], (1, 1, M, 2)
+        norm_uv = torch.stack([
+            2.0 * proj_uv_g[:, 0] / (Wd - 1) - 1.0,
+            2.0 * proj_uv_g[:, 1] / (Hd - 1) - 1.0,
+        ], dim=-1).unsqueeze(0).unsqueeze(0)
+        d_proj = F.grid_sample(desc2[b:b+1], norm_uv, mode='bilinear', align_corners=True)
+        d_proj = d_proj.squeeze(2).squeeze(0).t()  # (M, D)
+        d_proj = F.normalize(d_proj, dim=-1)
+
+        sim = (d_src * d_proj).sum(dim=-1)  # (M,)  cos similarity; gradient via d_proj→P_reg
+
+        # FusionTransformer to produce w_i (softmax over M correspondences)
+        # 输入用 .detach() 隔断 fusion 的梯度只流到 fusion_module 自己的 params
+        _, w_i = fusion_module(d_src.detach().unsqueeze(0), d_proj.detach().unsqueeze(0))
+        w_i = w_i.squeeze(0)  # (M,)
+
+        # Eq.8 (negative because we MAXIMIZE sim)
+        # SUM, per paper.  With softmax w_i (sum=1), this is a weighted average ∈ [-1, 1].
+        eq8 = -(w_i * sim).sum()
+        losses.append(eq8)
+        n_valid_total += sim.shape[0]
+        with torch.no_grad():
+            w_max_list.append(w_i.max().item())
+
+    if not losses:
+        return None, None
+    eq8_mean = torch.stack(losses).mean()
+    details = {
+        'eq8_desc_loss': eq8_mean.item(),
+        'eq8_n_valid_total': n_valid_total,
+        'eq8_w_i_max_mean': float(np.mean(w_max_list)),
+    }
+    return eq8_mean, details
 
 
 def _realestate_sample_mask(view_batch_dict, batch_size, device):
@@ -915,6 +1344,25 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                            'depthmap' in aux_view1 and aux_view1['depthmap'] is not None and
                            'camera_intrinsics' in aux_view2 and aux_view2['camera_intrinsics'] is not None)
 
+        # Method B: Eq.8 desc loss (replaces InfoNCE / sigmoid).
+        # Computed directly from descriptors + fusion_module + P_reg projection — bypass the
+        # MNN-based infonce block below.
+        loss_details_eq8 = None   # 必须在 if 外初始化, 不然 eq8 return None 时下面 update 会挂
+        if desc_prereqs_ok and DESC_LOSS_FORM == 'eq8':
+            _fm = getattr(base_model, 'fusion_transformer', None)
+            if _fm is None:
+                debug_print("Method B (eq8) skipped: no fusion_transformer on base_model")
+            else:
+                try:
+                    eq8_loss, eq8_details = compute_eq8_desc_loss(
+                        aux_view1, aux_view2, aux_output1, aux_output2, _fm)
+                    if eq8_loss is not None and torch.isfinite(eq8_loss):
+                        desc_loss = eq8_loss
+                        loss_details_eq8 = eq8_details  # surfaced below
+                except Exception as _e:
+                    print(f"[EQ8-ERR] {repr(_e)}", flush=True)
+            desc_prereqs_ok = False   # 跳过 InfoNCE/sigmoid 块, 防止双重 desc loss
+
         if desc_prereqs_ok:
             # Extract descriptors
             desc1_orig = aux_output1['desc'].float()
@@ -1321,66 +1769,41 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         scale_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
         ransac_active = 0.0
         
-        # Pose Consistency Loss (T_reg vs T_solver)
-        has_fusion_module = hasattr(base_model, 'fusion_transformer')
-        if TRAIN_RANSAC_CONSISTENCY and has_non_realestate and aux_output1 is not None and aux_output2 is not None and has_fusion_module:
+        # ===== ℒ_consistency (Approach 2 — GeLoc3r Eq.7) =====
+        # 旧实现 (sigmoid path, FusionTransformer-based) 整段 silent fail, pose_consistency_loss
+        # 恒 = 0. 现替换成 Approach 2: 描述子 mutual NN match -> GT depth 反投 3D ->
+        # RANSAC PnP -> P_solver (与 P_reg 路径独立) -> AngularError(R, t).
+        # 旧 'pts_anchor in locals()' 之类的 hack 全去掉; 失败时 print, 不静默.
+        consistency_details = {}  # always defined (used in loss_details.update)
+        fusion_nll_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
+        # Method B/C 都需要 fusion_module 在 real correspondences 上跑 (拿 w_i 做加权 RANSAC 或 NLL 监督)
+        fusion_module = getattr(base_model, 'fusion_transformer', None) if FUSION_MODE != 'off' else None
+        compute_nll = (FUSION_MODE == 'weight_ransac_bce')  # Method C
+        if TRAIN_RANSAC_CONSISTENCY and has_non_realestate and aux_output1 is not None and aux_output2 is not None:
             try:
-                # Reuse fusion outputs from model.forward to avoid a second FusionTransformer call.
-                alpha = aux_output1.get('fusion_alpha', None)
-                w_i = aux_output1.get('correspondence_weights', None)
-
-                if alpha is None or w_i is None:
-                    debug_print("  Pose consistency skipped: missing fusion outputs from model forward")
-                elif num_valid_pairs > 50:  # Only if we have enough correspondences
-                    T_reg = aux_output1['pose']  # [B_non_realestate, 4, 4]
-
-                    # Use sampled points for RANSAC (supporting B>1)
-                    try:
-                        # Check if we have the required variables from descriptor loss computation
-                        if 'pts_anchor' in locals() and 'coords_uv2' in locals():
-                            # Limit points for efficiency
-                            max_pts = min(100, pts_anchor.shape[1])
-                            pts_anchor_limited = pts_anchor[:, :max_pts]  # [B, max_pts, 3]
-                            coords_uv2_limited = coords_uv2[:, :max_pts]  # [B, max_pts, 2]
-                            w_i_limited = w_i[:, :min(max_pts, w_i.shape[1])]  # [B, max_pts]
-
-                            # Expand w_i if needed
-                            if w_i_limited.shape[1] < max_pts:
-                                # Pad with mean weight
-                                pad_size = max_pts - w_i_limited.shape[1]
-                                pad_weight = w_i_limited.mean(dim=1, keepdim=True).expand(-1, pad_size)
-                                w_i_limited = torch.cat([w_i_limited, pad_weight], dim=1)
-
-                            T_solver, inliers = enhanced_ransac(
-                                pts_anchor_limited,  # [B, N, 3]
-                                coords_uv2_limited,  # [B, N, 2]
-                                w_i_limited,         # [B, N]
-                                T_reg,               # [B, 4, 4]
-                                intrinsics1,         # [B, 3, 3]
-                                num_iterations=50,
-                                threshold=2.0
-                            )
-
-                            # Compute pose consistency loss
-                            pose_consistency_loss = F.mse_loss(T_solver, T_reg) * 0.1
-                            ransac_active = 1.0
-
-                            _ransac_diag(f"OK: enhanced_ransac ran -> pose_consistency_loss={pose_consistency_loss.item():.6f}")
-                            debug_print(f"  RANSAC inliers (avg): {inliers.float().mean().item():.2f}")
-                            debug_print(f"  Alpha values: mean={alpha.mean().item():.3f}, std={alpha.std().item():.3f}")
-
-                        else:
-                            _ransac_diag(f"SKIP: pts_anchor_in_locals={'pts_anchor' in locals()} coords_uv2_in_locals={'coords_uv2' in locals()}")
-
-                    except Exception as e:
-                        _ransac_diag(f"EXC inner (enhanced_ransac / pose-consistency): {repr(e)}\n{_traceback.format_exc()}")
+                # 选 non-realestate 子集对应的 view (跟 aux_output 对齐)
+                aux_view1 = _select_batch_samples(view1, non_realestate_mask)
+                aux_view2 = _select_batch_samples(view2, non_realestate_mask)
+                cl, cd = compute_geo_consistency_loss(
+                    aux_view1, aux_view2, aux_output1, aux_output2,
+                    fusion_module=fusion_module,
+                    compute_fusion_nll=compute_nll)
+                if cl is not None:
+                    pose_consistency_loss = cl['angular']
+                    if 'fusion_nll' in cl:
+                        fusion_nll_loss = cl['fusion_nll']
+                    consistency_details = cd
+                    ransac_active = 1.0
+                    _extra = (f" nll={cd['fusion_nll']:.4f} w_max={cd['fusion_w_i_max_mean']:.3f}"
+                              if 'fusion_nll' in cd else "")
+                    _ransac_diag(f"OK geo-consistency: rot={cd['consistency_rot_deg']:.2f}° "
+                                 f"trans={cd['consistency_trans_deg']:.2f}° "
+                                 f"n_samples={cd['consistency_n_samples']} "
+                                 f"inlier={cd['consistency_inlier_ratio_mean']:.2f}{_extra}")
                 else:
-                    debug_print(f"  Pose consistency skipped: num_valid_pairs={num_valid_pairs} <= 50")
-
+                    _ransac_diag(f"SKIP geo-consistency: no valid matches (desc/depth/MNN gave <8 pts)")
             except Exception as e:
-                _ransac_diag(f"EXC outer (aux-loss block): {repr(e)}\n{_traceback.format_exc()}")
-        elif has_non_realestate and aux_output1 is not None and aux_output2 is not None:
-            debug_print("  Pose consistency skipped: fusion_transformer not found on base model")
+                _ransac_diag(f"EXC geo-consistency: {repr(e)}\n{_traceback.format_exc()}")
         
         # Scale Loss (if scale prediction is available)
         if has_non_realestate and aux_output1 is not None and 'scale' in aux_output1:
@@ -1433,14 +1856,17 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
             weight_far = 0.0
             weight_pose = 1.0
         else:
-            weight_desc = 0.1  # Start with small weight
-            weight_cycle = 0  # Disable for now
-            weight_consistency = 0.05  # Weight for pose consistency
-            weight_scale = 0.02  # Weight for scale loss
-            weight_far = 0.02  # Weight for FAR loss
+            weight_desc = 0.1   # GeLoc3r paper λ_desc
+            weight_cycle = 0    # disabled
+            weight_consistency = 0.1   # GeLoc3r paper λ_consistency (Eq.7)
+            weight_scale = 0.02
+            weight_far = 0.02
             if DESC_ONLY_MODE:
                 # descriptor-loss 隔离测试: total_loss = pose + desc only
                 weight_cycle = weight_consistency = weight_scale = weight_far = 0.0
+            elif PDC_MODE:
+                # GeLoc3r 3-loss: pose + desc + consistency, scale/far/cycle 关掉
+                weight_cycle = weight_scale = weight_far = 0.0
 
             # Normalize weights to ensure they sum to reasonable values
             total_aux_weight = weight_desc + weight_cycle + weight_consistency + weight_scale + weight_far
@@ -1451,7 +1877,8 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                      weight_cycle * cycle_loss + \
                      weight_consistency * pose_consistency_loss + \
                      weight_scale * scale_loss + \
-                     weight_far * far_loss
+                     weight_far * far_loss + \
+                     FUSION_NLL_WEIGHT * fusion_nll_loss   # 0 unless FUSION_MODE='weight_ransac_bce' (Method C)
 
         # Prepare loss details
         loss_details = {}
@@ -1460,6 +1887,11 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         loss_details['desc_loss'] = desc_loss.item()
         loss_details['cycle_loss'] = cycle_loss.item()
         loss_details['pose_consistency_loss'] = pose_consistency_loss.item()
+        loss_details['fusion_nll_loss'] = fusion_nll_loss.item()  # 0 unless Method C active
+        # Geo consistency details (Approach 2 — angular errors in deg, sample count, inliers)
+        loss_details.update(consistency_details)
+        if loss_details_eq8 is not None:
+            loss_details.update(loss_details_eq8)  # Method B Eq.8 monitoring
         loss_details['scale_loss'] = scale_loss.item()
         loss_details['far_loss'] = far_loss.item()
         loss_details['ransac_active'] = ransac_active
@@ -1472,6 +1904,56 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         if 'pose_loss' not in loss_details and isinstance(pose_loss, torch.Tensor):
             loss_details['pose_loss'] = pose_loss.item()
         loss_details['total_loss'] = total_loss.item()
+
+        # ===== 诊断: per-loss gradient norm =====
+        # 在 total_loss.backward() (在 train.py 外) 之前, 用 torch.autograd.grad(...,
+        # retain_graph=True) 算每个 loss 单独对代表参数的梯度 norm. 不进 .grad,不影响优化器.
+        # 用来回答 "weight×loss×grad_norm 实际比例是多少" — 比纯看 weight 准.
+        if GRAD_LOG_EVERY > 0 and total_loss.requires_grad:
+            global _grad_log_step
+            _grad_log_step += 1
+            if _grad_log_step % GRAD_LOG_EVERY == 1:
+                try:
+                    # 选 2 个代表参数 (都是 cons 能到的):
+                    #   pose_head.fc_t.weight   -> 只有 pose + cons 能到 (desc skip)
+                    #   dec_blocks2.11.mlp.fc2.weight -> branch 2 decoder, pose / desc / cons 都到
+                    pose_param = None; dec_param = None
+                    for _n, _p in base_model.named_parameters():
+                        if pose_param is None and _n.endswith('pose_head.fc_t.weight'):
+                            pose_param = _p
+                        if dec_param is None and _n.endswith('dec_blocks2.11.mlp.fc2.weight'):
+                            dec_param = _p
+                        if pose_param is not None and dec_param is not None: break
+
+                    def _gn(loss_term, param):
+                        if param is None or not param.requires_grad or not loss_term.requires_grad:
+                            return None
+                        try:
+                            g = torch.autograd.grad(loss_term, param,
+                                                    retain_graph=True, allow_unused=True)[0]
+                            return float(g.norm()) if g is not None else 0.0
+                        except Exception as _ex:
+                            return None
+
+                    # 三个 loss 各自的"加权后 loss"
+                    components = []
+                    if isinstance(pose_loss, torch.Tensor):
+                        components.append(('pose', weight_pose * pose_loss, float(pose_loss)))
+                    if isinstance(desc_loss, torch.Tensor):
+                        components.append(('desc', weight_desc * desc_loss, float(desc_loss)))
+                    if isinstance(pose_consistency_loss, torch.Tensor):
+                        components.append(('cons', weight_consistency * pose_consistency_loss, float(pose_consistency_loss)))
+
+                    line = f"[GRAD-LOG] step={_grad_log_step}"
+                    for name, weighted_loss, raw_value in components:
+                        gp = _gn(weighted_loss, pose_param)
+                        gd = _gn(weighted_loss, dec_param)
+                        gp_s = f"{gp:.3e}" if gp is not None else "skip"
+                        gd_s = f"{gd:.3e}" if gd is not None else "skip"
+                        line += f"  {name}(raw={raw_value:+.3f} w*L={float(weighted_loss):+.4f} |g_pose|={gp_s} |g_dec|={gd_s})"
+                    print(line, flush=True)
+                except Exception as _ex:
+                    print(f"[GRAD-LOG] failed: {_ex}", flush=True)
 
         # 描述子区分度监控 (M2/M3 gap). 启用方式: 环境变量 RELOC3R_DESC_MONITOR_EVERY=50 之类。
         # gap 应稳定在 +0.7 附近 (训练前测过); 若塌到 <0.1 就是描述子坍缩, 立刻停止训练。

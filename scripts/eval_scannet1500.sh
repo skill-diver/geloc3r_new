@@ -22,8 +22,8 @@ set -e
 
 cd "$(dirname "$0")/.." || exit 1     # -> reloc3r_FAR_onlyworkonscannet/ (FAR 训练目录)
 
-GPU=${GPU:-1}
-CKPT=${CKPT:-/data2/jingxing/desc_test_double/checkpoint-10.pth}
+GPU=${GPU:-0}
+CKPT=${CKPT:-/data2/jingxing/desc_test_double/checkpoint-100.pth}
 AMP=${AMP:-1}
 
 if [ ! -f "$CKPT" ]; then
