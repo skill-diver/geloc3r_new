@@ -13,3 +13,16 @@ venv/
 
 # Tooling
 .DS_Store
+.codex
+install-codex.sh
+
+# Model weights / large binaries (do NOT commit, host externally)
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+
+# Generated images / debug plots
+*.png
+*.jpg
+*.jpeg

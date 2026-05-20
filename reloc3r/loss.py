@@ -1,3 +1,6 @@
+
+
+
 # references: DUSt3R: https://github.com/naver/dust3r
 
 import os
@@ -19,7 +22,17 @@ from dust3r.utils.geometry import (
 
 MIN_VALID_DEPTH = 0.1  # 10cm
 MAX_VALID_DEPTH = 10.0  # 10m
-DESC_LOSS_TEMPERATURE = 1.0 
+DESC_LOSS_TEMPERATURE = 1.0
+
+# Descriptor loss 形式开关。
+#   "sigmoid": -logsigmoid(sim) on positives only  (旧默认; 结构上 collapse-prone, M3 会逐步爬高)
+#   "infonce": cross-entropy(anchor @ positive.T / τ, identity)  (in-batch negatives, MASt3R/CLIP 标准)
+DESC_LOSS_FORM = os.environ.get("RELOC3R_DESC_LOSS", "sigmoid").lower()
+# InfoNCE 温度 (仅在 DESC_LOSS_FORM='infonce' 时生效). 0.1 是 CLIP/MASt3R 数量级.
+DESC_INFONCE_TAU = float(os.environ.get("RELOC3R_DESC_INFONCE_TAU", "0.1"))
+# InfoNCE N×N logits 上限. valid anchor 数常常 >50k -> 矩阵 OOM. 子采样到这个上限避免炸显存.
+# 4096 -> 64 MB logits, 训练显存可控. 8192 -> 256 MB.
+DESC_INFONCE_MAX_ANCHORS = int(os.environ.get("RELOC3R_DESC_INFONCE_MAX", "4096"))
 
 # ===== CONFIDENCE WEIGHTING CONFIG =====
 USE_CONFIDENCE_WEIGHTING = True   # 主开关：是否使用confidence-based weighting
@@ -29,6 +42,17 @@ CONFIDENCE_SHARPNESS = 2.0       # 权重分布的锐度
 
 # 全局调试开关 - 设为False完全禁用调试输出
 DEBUG_MODE = False  # confidence sampling已验证，关闭调试输出
+# 训练时RANSAC一致性分支开关（1:开启, 0:关闭）
+TRAIN_RANSAC_CONSISTENCY = os.environ.get("RELOC3R_TRAIN_RANSAC", "1") == "1"
+# descriptor-loss 隔离测试开关：1 -> total_loss 只含 pose + desc
+# (consistency / far / scale / cycle 权重全部置 0)。见 scripts/train_desc_test.sh
+DESC_ONLY_MODE = os.environ.get("RELOC3R_DESC_ONLY", "0") == "1"
+
+# 描述子区分度监控: 0 = off, N>0 = 每 N 个 loss 调用测一次 M2/M3 gap, 写进 loss_details.
+# M2 = GT 真对应点 cosine sim (positive), M3 = 跨图随机非对应 (negative). 正常 ≈ +0.7.
+# 若 gap 滑到 0.1 以下 = 描述子坍缩, 应当报警。
+DESC_MONITOR_EVERY = int(os.environ.get("RELOC3R_DESC_MONITOR_EVERY", "0"))
+_desc_monitor_step = 0
 
 #os.environ.get('RELOC3R_DEBUG', '0') == '1'
 
@@ -36,6 +60,18 @@ def debug_print(msg, force=False):
     """条件调试输出 - 只在DEBUG_MODE时输出"""
     if DEBUG_MODE or force:
         print(msg)
+
+
+# --- Diagnostic: surface whether/why the FAR RANSAC-consistency block runs ---
+import traceback as _traceback
+_RANSAC_DIAG = {"budget": 80}
+
+
+def _ransac_diag(msg):
+    """Budget-limited diagnostic print for the FAR/RANSAC consistency block."""
+    if _RANSAC_DIAG["budget"] > 0:
+        _RANSAC_DIAG["budget"] -= 1
+        print(f"[RANSAC-DIAG] {msg}", flush=True)
 
 
 def _normalize_dataset_names(dataset_field):
@@ -54,6 +90,112 @@ def _is_realestate_batch(view_batch_dict):
     if not dataset_names:
         return False
     return all('realestate' in name for name in dataset_names)
+
+
+@torch.no_grad()
+def _compute_desc_gap(view1, view2, output1, output2, n_samples=400):
+    """描述子区分度: 一次 forward 内随机采样 n_samples 个点, 算 M2 vs M3。
+    返回 (m2_mean, m3_mean, n_valid). 不会反向传播。
+    与 /tmp/m2m3_after_asymmetric.py 等价但只用 1 batch、采点更少, 适合训练循环里频繁调用。
+    """
+    if 'desc' not in output1 or 'desc' not in output2:
+        return None
+    desc1 = output1['desc'].detach().float()
+    desc2 = output2['desc'].detach().float()
+    # 统一到 B,D,H,W
+    if desc1.ndim == 4 and desc1.shape[3] < desc1.shape[1]:
+        desc1 = desc1.permute(0, 3, 1, 2).contiguous()
+        desc2 = desc2.permute(0, 3, 1, 2).contiguous()
+    B, D, Hd, Wd = desc1.shape
+    depth1 = view1['depthmap'].float()
+    if depth1.ndim == 4: depth1 = depth1.squeeze(1)
+    K1 = view1['camera_intrinsics'].float(); K2 = view2['camera_intrinsics'].float()
+    pose1 = view1['camera_pose'].float(); pose2 = view2['camera_pose'].float()
+    gt_c2_c1 = torch.inverse(pose2) @ pose1
+    pts1, vmask = depthmap_to_camera_coordinates_torch(depth1, K1)
+    Hi, Wi = depth1.shape[-2:]
+    if (Hi, Wi) != (Hd, Wd):
+        pts1 = F.interpolate(pts1.permute(0,3,1,2), size=(Hd,Wd),
+                             mode='bilinear', align_corners=False).permute(0,2,3,1)
+        vmask = F.interpolate(vmask.unsqueeze(1).float(), size=(Hd,Wd),
+                              mode='nearest').squeeze(1).bool()
+        K2s = K2.clone(); K2s[:,0,:] *= Wd/Wi; K2s[:,1,:] *= Hd/Hi
+    else:
+        K2s = K2
+    d1n = F.normalize(desc1, dim=1); d2n = F.normalize(desc2, dim=1)
+    m2_list, m3_list = [], []
+    dev = desc1.device
+    for b in range(B):
+        flat1 = d1n[b].reshape(D, -1).t()
+        flat2 = d2n[b].reshape(D, -1).t()
+        # M3 negative
+        i = torch.randint(0, flat1.shape[0], (n_samples,), device=dev)
+        j = torch.randint(0, flat2.shape[0], (n_samples,), device=dev)
+        m3_list.append((flat1[i] * flat2[j]).sum(-1))
+        # M2 positive
+        vi = vmask[b].reshape(-1).nonzero(as_tuple=False).flatten()
+        if vi.numel() < 50:
+            continue
+        sel = vi[torch.randint(0, vi.numel(), (n_samples,), device=dev)]
+        pc1 = pts1[b].reshape(-1, 3)[sel].unsqueeze(0)
+        pc2 = geotrf_torch(gt_c2_c1[b:b+1], pc1)
+        uv2, vproj = project_points_torch(pc2, K2s[b:b+1], (Hd, Wd))
+        nuv = normalize_grid_coords_torch(uv2, (Hd, Wd)).clamp(-1, 1).unsqueeze(1)
+        dt = F.grid_sample(d2n[b:b+1], nuv, mode='bilinear', align_corners=False)
+        dt = F.normalize(dt.squeeze(2).squeeze(0).t(), dim=-1)
+        inb = (uv2[...,0]>=0)&(uv2[...,0]<Wd)&(uv2[...,1]>=0)&(uv2[...,1]<Hd)
+        good = (vproj & inb).reshape(-1)
+        m2_list.append((flat1[sel] * dt).sum(-1)[good])
+    if not m2_list or not m3_list:
+        return None
+    m2 = torch.cat(m2_list); m3 = torch.cat(m3_list)
+    return float(m2.mean()), float(m3.mean()), int(m2.numel())
+
+
+def _realestate_sample_mask(view_batch_dict, batch_size, device):
+    """Return per-sample mask that marks RealEstate entries in a collated batch."""
+    dataset_names = _normalize_dataset_names(view_batch_dict.get('dataset', None))
+    if not dataset_names:
+        return torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+    if len(dataset_names) == 1 and batch_size > 1:
+        dataset_names = dataset_names * batch_size
+    elif len(dataset_names) != batch_size:
+        if len(dataset_names) < batch_size:
+            dataset_names = dataset_names + [dataset_names[-1]] * (batch_size - len(dataset_names))
+        else:
+            dataset_names = dataset_names[:batch_size]
+
+    return torch.tensor(['realestate' in name for name in dataset_names], dtype=torch.bool, device=device)
+
+
+def _select_batch_samples(batch_dict, sample_mask):
+    """Select entries whose first dimension matches batch size and keep others untouched."""
+    idx_cpu = sample_mask.nonzero(as_tuple=False).flatten().to('cpu')
+    idx_list = idx_cpu.tolist()
+    batch_size = int(sample_mask.numel())
+
+    selected = {}
+    for key, value in batch_dict.items():
+        if torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == batch_size:
+            idx_t = idx_cpu if value.device.type == 'cpu' else idx_cpu.to(value.device)
+            selected[key] = value.index_select(0, idx_t)
+        elif isinstance(value, np.ndarray) and value.ndim > 0 and value.shape[0] == batch_size:
+            selected[key] = value[idx_list]
+        elif isinstance(value, list) and len(value) == batch_size:
+            selected[key] = [value[i] for i in idx_list]
+        elif isinstance(value, tuple) and len(value) == batch_size:
+            selected[key] = tuple(value[i] for i in idx_list)
+        else:
+            selected[key] = value
+    return selected
+
+
+def _unwrap_model(model):
+    """Return the underlying nn.Module (unwrap DDP/DataParallel wrappers)."""
+    while hasattr(model, 'module'):
+        model = model.module
+    return model
 
 def check_pose_sanity(pose, max_translation=10.0, ortho_threshold=0.01):
     """
@@ -341,7 +483,7 @@ def enhanced_ransac(pts_3d, pts_2d, weights, T_reg, intrinsics,
     best_T = T_reg
     best_mask = torch.ones(N, dtype=torch.bool, device=device)
     
-    for _ in range(num_iterations):
+    for iteration in range(num_iterations):
         # Weighted random sampling
         try:
             indices = np.random.choice(N, size=6, p=probs, replace=False)
@@ -672,6 +814,7 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
     # --- Model Forward ---
     with torch.amp.autocast('cuda', enabled=bool(use_amp)):
         output1, output2 = model(view1, view2)
+    base_model = _unwrap_model(model)
 
     # --- Loss Calculation ---
     with torch.amp.autocast('cuda', enabled=False):
@@ -691,9 +834,24 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
             if ret == 'loss': return total_loss, loss_details
             else: return result
 
-        # Get batch size
+        # Get batch size and per-sample dataset masks.
         B = output1['pose'].shape[0]
-        is_realestate_batch = _is_realestate_batch(view1) or _is_realestate_batch(view2)
+        realestate_mask_v1 = _realestate_sample_mask(view1, B, device)
+        realestate_mask_v2 = _realestate_sample_mask(view2, B, device)
+        realestate_mask = realestate_mask_v1 | realestate_mask_v2
+        non_realestate_mask = ~realestate_mask
+        is_realestate_batch = bool(realestate_mask.all())
+        has_non_realestate = bool(non_realestate_mask.any())
+
+        # Auxiliary (depth/FAR) losses are computed only on non-RealEstate samples.
+        if has_non_realestate and bool(realestate_mask.any()):
+            aux_view1 = _select_batch_samples(view1, non_realestate_mask)
+            aux_view2 = _select_batch_samples(view2, non_realestate_mask)
+            aux_output1 = _select_batch_samples(output1, non_realestate_mask)
+            aux_output2 = _select_batch_samples(output2, non_realestate_mask)
+        else:
+            aux_view1, aux_view2 = view1, view2
+            aux_output1, aux_output2 = output1, output2
 
         # Basic pose validation
         debug_print("\n=== POSE DEFINITION CHECK ===")
@@ -715,6 +873,11 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         # 检查GT姿态计算
         gt_pose_c1_c2 = inv_pose_torch(view1['camera_pose']) @ view2['camera_pose']
         gt_pose_c2_c1_check = inv_pose_torch(view2['camera_pose']) @ view1['camera_pose']
+
+        if has_non_realestate and bool(realestate_mask.any()):
+            gt_pose_c2_c1_aux = gt_pose_c2_c1[non_realestate_mask]
+        else:
+            gt_pose_c2_c1_aux = gt_pose_c2_c1
 
         # Numerical stability checks
         debug_print(f"output1['pose'] has NaN? {torch.isnan(output1['pose']).any()}")
@@ -739,35 +902,35 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
             pose_loss_details = {}
 
         # Calculate Cycle Consistency Loss
-        if not is_realestate_batch and 'pose' in output1 and 'pose' in output2:
-            cycle_loss = add_cycle_consistency_loss(output1, output2, weight=0.1)
+        if has_non_realestate and 'pose' in aux_output1 and 'pose' in aux_output2:
+            cycle_loss = add_cycle_consistency_loss(aux_output1, aux_output2, weight=0.1)
             if not torch.isfinite(cycle_loss):
                 cycle_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
 
         # Calculate Descriptor Similarity Loss
-        desc_prereqs_ok = (isinstance(output1, dict) and 'desc' in output1 and output1['desc'] is not None and
-                           isinstance(output2, dict) and 'desc' in output2 and output2['desc'] is not None and
-                           'camera_intrinsics' in view1 and view1['camera_intrinsics'] is not None and
-                           'depthmap' in view1 and view1['depthmap'] is not None and
-                           'camera_intrinsics' in view2 and view2['camera_intrinsics'] is not None and
-                           not is_realestate_batch)
+        desc_prereqs_ok = (has_non_realestate and
+                           isinstance(aux_output1, dict) and 'desc' in aux_output1 and aux_output1['desc'] is not None and
+                           isinstance(aux_output2, dict) and 'desc' in aux_output2 and aux_output2['desc'] is not None and
+                           'camera_intrinsics' in aux_view1 and aux_view1['camera_intrinsics'] is not None and
+                           'depthmap' in aux_view1 and aux_view1['depthmap'] is not None and
+                           'camera_intrinsics' in aux_view2 and aux_view2['camera_intrinsics'] is not None)
 
         if desc_prereqs_ok:
             # Extract descriptors
-            desc1_orig = output1['desc'].float()
-            desc2_orig = output2['desc'].float()
+            desc1_orig = aux_output1['desc'].float()
+            desc2_orig = aux_output2['desc'].float()
 
             # **NEW: Step 1 - 检查confidence map**
             debug_print("\n=== CONFIDENCE MAP CHECK ===")
             
             # 检查是否有confidence
-            conf1 = output1.get('conf', None)
-            conf2 = output2.get('conf', None)
-            desc_conf1 = output1.get('desc_conf', None)
-            desc_conf2 = output2.get('desc_conf', None)
+            conf1 = aux_output1.get('conf', None)
+            conf2 = aux_output2.get('conf', None)
+            desc_conf1 = aux_output1.get('desc_conf', None)
+            desc_conf2 = aux_output2.get('desc_conf', None)
             
-            debug_print(f"Available keys in output1: {list(output1.keys())}")
-            debug_print(f"Available keys in output2: {list(output2.keys())}")
+            debug_print(f"Available keys in output1: {list(aux_output1.keys())}")
+            debug_print(f"Available keys in output2: {list(aux_output2.keys())}")
             
             if conf1 is not None:
                 debug_print(f"conf1 shape: {conf1.shape}, dtype: {conf1.dtype}")
@@ -786,7 +949,7 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
             debug_print("=== END CONFIDENCE CHECK ===\n")
 
             # Extract depth and intrinsics
-            gt_depthmap1 = view1['depthmap'].float()
+            gt_depthmap1 = aux_view1['depthmap'].float()
             if gt_depthmap1.ndim == 4: 
                 gt_depthmap1 = gt_depthmap1.squeeze(1)
 
@@ -854,8 +1017,8 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                 debug_print(f"  - Low weight ratio (<0.3): {(confidence_weights < 0.3).float().mean():.1%}")
                 debug_print("=== END CONFIDENCE WEIGHTING ===\n")
         
-            intrinsics1 = view1['camera_intrinsics'].float()
-            intrinsics2 = view2['camera_intrinsics'].float()
+            intrinsics1 = aux_view1['camera_intrinsics'].float()
+            intrinsics2 = aux_view2['camera_intrinsics'].float()
 
             # Check depth validity
             valid_depth_ratio = (gt_depthmap1 > 0.01).float().mean()
@@ -909,10 +1072,8 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                     debug_print(f"  No confidence weighting applied")
                 
                 # Sample anchors with appropriate stride
+                # Keep anchor sampling dense for continuity with earlier checkpoints.
                 sampling_stride_val = 1
-                if hasattr(model, 'patch_embed') and hasattr(model.patch_embed, 'patch_size'):
-                    patch_sz = model.patch_embed.patch_size[0]
-                    sampling_stride_val = max(8, patch_sz // 2)
                 debug_print(f"  Sampling stride: {sampling_stride_val}")
 
                 pts_anchor, desc_anchor, valid_anchor_mask = sample_anchors_grid_torch(
@@ -933,8 +1094,9 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                 debug_print(f"Are all original depths positive? {(pts_anchor[..., 2] > 0).all()}")
 
                 if valid_anchor_mask.sum().item() > 100:  # 确保有足够的有效点
-                    # 获取预测的相对位姿
-                    pose_pred_c2_from_c1 = output2['pose'].float()
+                    # 获取预测的相对位姿:回归头预测的 cam1->cam2 = output1['pose']
+                    # (output2['pose'] 是 cam2->cam1,方向相反 —— 见 RelativeCameraPoseRegression.get_poses)
+                    pose_pred_c2_from_c1 = aux_output1['pose'].float()
                     
                     # 位姿合理性检查
                     pose_sanity_check = check_pose_sanity(pose_pred_c2_from_c1)
@@ -942,55 +1104,50 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                         debug_print(f"WARNING: Pose sanity check failed, skipping descriptor loss")
                         desc_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
                     else:
-                        # 位姿方向验证
-                        pose_pred_c2_from_c1 = verify_pose_direction(
-                            output2['pose'], gt_pose_c2_c1, pts_anchor[:, :100]  # 使用前100个点测试
-                        )
-
-                        # 尺度归一化
-                        with torch.no_grad():
-                            # 计算GT姿态和预测姿态的平移尺度
-                            gt_trans_norm = gt_pose_c2_c1[:, :3, 3].norm(dim=-1).mean()
-                            pred_trans_norm = pose_pred_c2_from_c1[:, :3, 3].norm(dim=-1).mean()
-                            
-                            debug_print(f"\n--- Scale normalization ---")
-                            debug_print(f"GT translation norm: {gt_trans_norm:.4f}")
-                            debug_print(f"Pred translation norm: {pred_trans_norm:.4f}")
-                            
-                            if pred_trans_norm > 0.01 and gt_trans_norm > 0.01:  # 避免除零
-                                scale_factor = gt_trans_norm / pred_trans_norm
-                                debug_print(f"Scale factor: {scale_factor:.4f}")
-
-                                # 使用软尺度调整
-                                adjusted_scale = soft_scale_adjustment(scale_factor, debug_mode=True)
-                                if abs(adjusted_scale - 1.0) > 0.01:
-                                    debug_print(f"  Applying scale adjustment: {adjusted_scale:.4f}")
-                                    pose_pred_c2_from_c1 = pose_pred_c2_from_c1.clone()
-                                    pose_pred_c2_from_c1[:, :3, 3] *= adjusted_scale
-                                    
-                                    # 验证调整后的尺度
-                                    new_pred_norm = pose_pred_c2_from_c1[:, :3, 3].norm(dim=-1).mean()
-                                    debug_print(f"  After adjustment: pred norm = {new_pred_norm:.4f}")
-                            else:
-                                debug_print(f"  WARNING: Translation norm too small, skipping scale normalization")
-                        
+                        # ── 投影位姿构造 ──────────────────────────────────────────
+                        # 旋转 + 平移方向: 用预测值(可观测、被 pose loss 监督, 梯度照常
+                        #   回传 → desc loss 仍能正则化这 5 个自由度)。
+                        # 平移模长: 用 per-sample 的 GT 基线替换。两视图下平移模长不可观测
+                        #   (单目尺度歧义), reloc3r 的 pose loss 也归一化掉、根本不监督它;
+                        #   它属于"场景几何输入", 与 desc loss 已在用的 GT 深度 / GT 内参
+                        #   同类 —— 替换它不构成对被监督量(R, t 方向)的 GT 泄漏。
+                        # 若不替换: 回归头输出的 ‖t‖ 是任意单位(实测常≈数米), 而 pts_anchor
+                        #   是 GT 深度反投影的米制点云 → geotrf 投影点偏差达数米, desc loss
+                        #   在几何无意义的投影上计算(参见被删除的旧"尺度归一化"块)。
+                        # F.normalize: t / max(‖t‖, 1e-12) —— 正常量级下精确, ‖t‖→0 时安全
+                        t_pred_dir = F.normalize(pose_pred_c2_from_c1[:, :3, 3], p=2, dim=-1)   # 方向(保留梯度)
+                        t_gt_mag = gt_pose_c2_c1_aux[:, :3, 3].norm(dim=-1, keepdim=True).detach()  # GT 基线模长(不回传)
+                        pose_for_proj = pose_pred_c2_from_c1.clone()
+                        pose_for_proj[:, :3, 3] = t_pred_dir * t_gt_mag                 # 方向(预测) × 模长(GT)
+                        pose_pred_c2_from_c1 = pose_for_proj
                         # 变换3D点到相机2
                         pts3d_projected_in_cam2 = geotrf_torch(pose_pred_c2_from_c1, pts_anchor)
                         
-                        # 变换后深度检查
+                        # 变换后深度检查 (仅作诊断: 投影到相机2后落在相机后面的点比例)
                         transformed_depths = pts3d_projected_in_cam2[..., 2]
                         negative_depth_ratio = (transformed_depths < 0).float().mean()
-                        
-                        if negative_depth_ratio > 0.5:  # 超过50%的点在相机后面
-                            debug_print(f"WARNING: {negative_depth_ratio:.1%} points behind camera 2, trying inverse pose")
-                            # 尝试使用逆位姿
-                            pose_pred_c2_from_c1_inv = torch.inverse(pose_pred_c2_from_c1)
-                            pts3d_projected_in_cam2_inv = geotrf_torch(pose_pred_c2_from_c1_inv, pts_anchor)
-                            neg_ratio_inv = (pts3d_projected_in_cam2_inv[..., 2] < 0).float().mean()
-                            
-                            if neg_ratio_inv < negative_depth_ratio:
-                                pose_pred_c2_from_c1 = pose_pred_c2_from_c1_inv
-                                pts3d_projected_in_cam2 = pts3d_projected_in_cam2_inv
+                        if negative_depth_ratio > 0.5:
+                            debug_print(f"WARNING: {negative_depth_ratio:.1%} points behind camera 2 "
+                                        f"(预测位姿较差; 这些点由 project_points_torch 的 "
+                                        f"valid_depth_mask (Z>0.1) 自动剔除, 无需在此处理)")
+
+                        # ── 已移除「>50% 点在相机后面 -> 改用 inverse(pose)」兜底块 ──────────
+                        # 原因: (1) 它在 loss 看到预测前把 pose 换成 inverse(pose), 属于"预测洗白",
+                        #         与已删除的 verify_pose_direction 同类 —— desc loss 无法再监督方向;
+                        #       (2) 位姿方向约定已验证 (output1['pose']=cam1->cam2), 收敛模型不会
+                        #         系统性预测反向位姿;
+                        #       (3) 冷启动期位姿只是"差"而非"反", 却会频繁触发 >50% 阈值 -> 逐 batch
+                        #         随机切到 inverse(坏位姿), 梯度时而穿过 torch.inverse 时而不穿
+                        #         -> 注入噪声;
+                        #       (4) 相机后面的点本就由 project_points_torch 的 valid_depth_mask
+                        #         剔除, 无需在此"修正"。
+                        # if negative_depth_ratio > 0.5:
+                        #     pose_pred_c2_from_c1_inv = torch.inverse(pose_pred_c2_from_c1)
+                        #     pts3d_projected_in_cam2_inv = geotrf_torch(pose_pred_c2_from_c1_inv, pts_anchor)
+                        #     neg_ratio_inv = (pts3d_projected_in_cam2_inv[..., 2] < 0).float().mean()
+                        #     if neg_ratio_inv < negative_depth_ratio:
+                        #         pose_pred_c2_from_c1 = pose_pred_c2_from_c1_inv
+                        #         pts3d_projected_in_cam2 = pts3d_projected_in_cam2_inv
                         
                         # 投影到图像2
                         coords_uv2, valid_projection_mask = project_points_torch(
@@ -1081,37 +1238,75 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                                     desc_anchor_valid = desc_anchor_flat[final_valid_pair_mask]
                                     desc_positive_valid = desc_positive_flat[final_valid_pair_mask]
 
-                                    # Compute dot product similarity
+                                    # Cosine sim (both already L2 normalized)
                                     sim = (desc_anchor_valid * desc_positive_valid).sum(dim=-1)
-                                    scaled_sim = sim / DESC_LOSS_TEMPERATURE
-                                    
-                                    # Apply confidence weighting to loss
-                                    if USE_CONFIDENCE_WEIGHTING and conf_weights_anchor is not None:
-                                        # 获取对应的权重
-                                        conf_weights_flat = conf_weights_anchor.reshape(B_pts * N_pts)
-                                        conf_weights_valid = conf_weights_flat[final_valid_pair_mask]
-                                        
-                                        # 加权损失
-                                        point_losses = -F.logsigmoid(scaled_sim)
-                                        weighted_losses = point_losses * conf_weights_valid
-                                        current_desc_loss = weighted_losses.sum() / conf_weights_valid.sum()
-                                        
-                                        # 统计信息
-                                        debug_print(f"  Confidence weighting applied:")
-                                        debug_print(f"    - Unweighted loss: {point_losses.mean():.4f}")
-                                        debug_print(f"    - Weighted loss: {current_desc_loss:.4f}")
-                                        debug_print(f"    - Weight sum: {conf_weights_valid.sum():.1f}")
-                                        debug_print(f"    - Effective samples: {conf_weights_valid.sum():.1f}/{num_valid_pairs}")
-                                    else:
-                                        current_desc_loss = -F.logsigmoid(scaled_sim).mean() 
 
-                                    if epoch % 10 == 0 and data_iter_step < 5:  # 每10个epoch的前5个batch打印
-                                        debug_print(f"\n--- LogSigmoid Loss Debug ---")
-                                        debug_print(f"Similarity range: [{sim.min():.3f}, {sim.max():.3f}]")
-                                        debug_print(f"Linear loss would be: {(1.0 - sim).mean():.4f}")
-                                        debug_print(f"LogSigmoid loss is: {current_desc_loss:.4f}")
-                                        debug_print(f"% high similarity (>0.8): {(sim > 0.8).float().mean():.1%}")
-                                    
+                                    # ---- Loss form switch: InfoNCE vs sigmoid ----
+                                    if DESC_LOSS_FORM == "infonce":
+                                        # In-batch negatives: anchor_i 的 positive 是 desc_positive_valid[i],
+                                        # 其它 desc_positive_valid[j] (j != i) 自动充当负样本.
+                                        # logits[i, j] = anchor_i · positive_j / τ   shape (N, N)
+                                        # label[i] = i (positive 在对角线上).
+                                        # 与 -logsigmoid 不同, InfoNCE 没有「全图同向」最优解 ->
+                                        # 必须让 sim+ > sim_negs, 数学上禁止 M3 坍缩到 M2.
+                                        #
+                                        # OOM 保护: N=80k 时 N×N float32 = 25GB. 子采样到 DESC_INFONCE_MAX_ANCHORS.
+                                        if USE_CONFIDENCE_WEIGHTING and conf_weights_anchor is not None:
+                                            conf_weights_flat = conf_weights_anchor.reshape(B_pts * N_pts)
+                                            conf_weights_valid_full = conf_weights_flat[final_valid_pair_mask]
+                                        else:
+                                            conf_weights_valid_full = None
+                                        N_anchor = desc_anchor_valid.shape[0]
+                                        if N_anchor > DESC_INFONCE_MAX_ANCHORS:
+                                            idx = torch.randperm(N_anchor, device=desc_anchor_valid.device)[:DESC_INFONCE_MAX_ANCHORS]
+                                            desc_anchor_sub = desc_anchor_valid[idx]
+                                            desc_positive_sub = desc_positive_valid[idx]
+                                            conf_sub = conf_weights_valid_full[idx] if conf_weights_valid_full is not None else None
+                                        else:
+                                            desc_anchor_sub = desc_anchor_valid
+                                            desc_positive_sub = desc_positive_valid
+                                            conf_sub = conf_weights_valid_full
+
+                                        logits = (desc_anchor_sub @ desc_positive_sub.t()) / DESC_INFONCE_TAU
+                                        labels = torch.arange(desc_anchor_sub.shape[0], device=desc_anchor_sub.device)
+                                        if conf_sub is not None:
+                                            per_anchor = F.cross_entropy(logits, labels, reduction='none')
+                                            current_desc_loss = (per_anchor * conf_sub).sum() / conf_sub.sum().clamp(min=1e-6)
+                                        else:
+                                            current_desc_loss = F.cross_entropy(logits, labels)
+
+                                        if epoch % 10 == 0 and data_iter_step < 5:
+                                            with torch.no_grad():
+                                                neg_mask = ~torch.eye(logits.shape[0], dtype=torch.bool, device=logits.device)
+                                                neg_sim_mean = ((logits * DESC_INFONCE_TAU)[neg_mask]).mean()
+                                                debug_print(f"\n--- InfoNCE Loss Debug ---")
+                                                debug_print(f"N_anchors={logits.shape[0]} τ={DESC_INFONCE_TAU:.3f}")
+                                                debug_print(f"sim+ mean={sim.mean():+.3f}   sim- mean={neg_sim_mean:+.3f}")
+                                                debug_print(f"InfoNCE loss = {current_desc_loss:.4f}  (lower bound = log({logits.shape[0]}) if random)")
+                                    else:
+                                        # 旧 sigmoid 形式: -logsigmoid(sim+) 只算正样本.
+                                        # 保留作为 baseline / 对照. 已确认 collapse-prone.
+                                        scaled_sim = sim / DESC_LOSS_TEMPERATURE
+                                        if USE_CONFIDENCE_WEIGHTING and conf_weights_anchor is not None:
+                                            conf_weights_flat = conf_weights_anchor.reshape(B_pts * N_pts)
+                                            conf_weights_valid = conf_weights_flat[final_valid_pair_mask]
+                                            point_losses = -F.logsigmoid(scaled_sim)
+                                            weighted_losses = point_losses * conf_weights_valid
+                                            current_desc_loss = weighted_losses.sum() / conf_weights_valid.sum()
+                                            debug_print(f"  Confidence weighting applied:")
+                                            debug_print(f"    - Unweighted loss: {point_losses.mean():.4f}")
+                                            debug_print(f"    - Weighted loss: {current_desc_loss:.4f}")
+                                            debug_print(f"    - Weight sum: {conf_weights_valid.sum():.1f}")
+                                            debug_print(f"    - Effective samples: {conf_weights_valid.sum():.1f}/{num_valid_pairs}")
+                                        else:
+                                            current_desc_loss = -F.logsigmoid(scaled_sim).mean()
+                                        if epoch % 10 == 0 and data_iter_step < 5:
+                                            debug_print(f"\n--- LogSigmoid Loss Debug ---")
+                                            debug_print(f"Similarity range: [{sim.min():.3f}, {sim.max():.3f}]")
+                                            debug_print(f"Linear loss would be: {(1.0 - sim).mean():.4f}")
+                                            debug_print(f"LogSigmoid loss is: {current_desc_loss:.4f}")
+                                            debug_print(f"% high similarity (>0.8): {(sim > 0.8).float().mean():.1%}")
+
                                     if torch.isfinite(current_desc_loss):
                                         desc_loss = current_desc_loss
 
@@ -1124,18 +1319,20 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         # ===== FAR-inspired Auxiliary Losses =====
         pose_consistency_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
         scale_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
+        ransac_active = 0.0
         
         # Pose Consistency Loss (T_reg vs T_solver)
-        if (not is_realestate_batch) and output1 is not None and output2 is not None and hasattr(model, 'fusion_transformer'):
+        has_fusion_module = hasattr(base_model, 'fusion_transformer')
+        if TRAIN_RANSAC_CONSISTENCY and has_non_realestate and aux_output1 is not None and aux_output2 is not None and has_fusion_module:
             try:
                 # Reuse fusion outputs from model.forward to avoid a second FusionTransformer call.
-                alpha = output1.get('fusion_alpha', None)
-                w_i = output1.get('correspondence_weights', None)
+                alpha = aux_output1.get('fusion_alpha', None)
+                w_i = aux_output1.get('correspondence_weights', None)
 
                 if alpha is None or w_i is None:
                     debug_print("  Pose consistency skipped: missing fusion outputs from model forward")
                 elif num_valid_pairs > 50:  # Only if we have enough correspondences
-                    T_reg = output1['pose']  # [B, 4, 4]
+                    T_reg = aux_output1['pose']  # [B_non_realestate, 4, 4]
 
                     # Use sampled points for RANSAC (supporting B>1)
                     try:
@@ -1166,29 +1363,32 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
 
                             # Compute pose consistency loss
                             pose_consistency_loss = F.mse_loss(T_solver, T_reg) * 0.1
+                            ransac_active = 1.0
 
-                            debug_print(f"  Pose consistency loss: {pose_consistency_loss:.4f}")
+                            _ransac_diag(f"OK: enhanced_ransac ran -> pose_consistency_loss={pose_consistency_loss.item():.6f}")
                             debug_print(f"  RANSAC inliers (avg): {inliers.float().mean().item():.2f}")
                             debug_print(f"  Alpha values: mean={alpha.mean().item():.3f}, std={alpha.std().item():.3f}")
 
                         else:
-                            debug_print(f"  RANSAC skipped: pts_anchor/coords_uv2 not available")
+                            _ransac_diag(f"SKIP: pts_anchor_in_locals={'pts_anchor' in locals()} coords_uv2_in_locals={'coords_uv2' in locals()}")
 
                     except Exception as e:
-                        debug_print(f"  RANSAC failed: {e}")
+                        _ransac_diag(f"EXC inner (enhanced_ransac / pose-consistency): {repr(e)}\n{_traceback.format_exc()}")
                 else:
                     debug_print(f"  Pose consistency skipped: num_valid_pairs={num_valid_pairs} <= 50")
 
             except Exception as e:
-                debug_print(f"  Auxiliary loss computation failed: {e}")
+                _ransac_diag(f"EXC outer (aux-loss block): {repr(e)}\n{_traceback.format_exc()}")
+        elif has_non_realestate and aux_output1 is not None and aux_output2 is not None:
+            debug_print("  Pose consistency skipped: fusion_transformer not found on base model")
         
         # Scale Loss (if scale prediction is available)
-        if (not is_realestate_batch) and output1 is not None and 'scale' in output1:
+        if has_non_realestate and aux_output1 is not None and 'scale' in aux_output1:
             try:
-                predicted_scale = output1['scale']  # [B, 1]
+                predicted_scale = aux_output1['scale']  # [B_non_realestate, 1]
                 # Compute ground truth scale
-                gt_trans_norm = gt_pose_c2_c1[:, :3, 3].norm(dim=-1, keepdim=True)  # [B, 1]
-                pred_trans_norm = output1['pose'][:, :3, 3].norm(dim=-1, keepdim=True)  # [B, 1]
+                gt_trans_norm = gt_pose_c2_c1_aux[:, :3, 3].norm(dim=-1, keepdim=True)  # [B_non_realestate, 1]
+                pred_trans_norm = aux_output1['pose'][:, :3, 3].norm(dim=-1, keepdim=True)  # [B_non_realestate, 1]
                 
                 # Avoid division by zero with proper masking
                 valid_pred_mask = pred_trans_norm > 0.01
@@ -1211,21 +1411,21 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
                     debug_print(f"  Scale loss: {scale_loss:.4f}")
                     debug_print(f"  Predicted scale: {predicted_scale.mean():.3f}")
                     debug_print(f"  Ground truth scale: {gt_scale.mean():.3f}")
-                    debug_print(f"  Valid samples: {valid_mask.sum().item()}/{B}")
+                    debug_print(f"  Valid samples: {valid_mask.sum().item()}/{predicted_scale.shape[0]}")
                 else:
                     debug_print(f"  Scale loss: No valid samples for scale computation")
             except Exception as e:
                 debug_print(f"  Scale loss computation failed: {e}")
 
         # Calculate FAR Loss
-        if is_realestate_batch:
+        if not has_non_realestate:
             far_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
             far_details = {}
         else:
-            far_loss, far_details = compute_far_loss(output1, output2, device)
+            far_loss, far_details = compute_far_loss(aux_output1, aux_output2, device)
         
         # Combine losses with weight scheduling
-        if is_realestate_batch:
+        if not has_non_realestate:
             weight_desc = 0.0
             weight_cycle = 0.0
             weight_consistency = 0.0
@@ -1238,6 +1438,9 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
             weight_consistency = 0.05  # Weight for pose consistency
             weight_scale = 0.02  # Weight for scale loss
             weight_far = 0.02  # Weight for FAR loss
+            if DESC_ONLY_MODE:
+                # descriptor-loss 隔离测试: total_loss = pose + desc only
+                weight_cycle = weight_consistency = weight_scale = weight_far = 0.0
 
             # Normalize weights to ensure they sum to reasonable values
             total_aux_weight = weight_desc + weight_cycle + weight_consistency + weight_scale + weight_far
@@ -1259,13 +1462,40 @@ def loss_of_one_batch(batch, model, criterion, device, use_amp=False, ret=None, 
         loss_details['pose_consistency_loss'] = pose_consistency_loss.item()
         loss_details['scale_loss'] = scale_loss.item()
         loss_details['far_loss'] = far_loss.item()
+        loss_details['ransac_active'] = ransac_active
+        loss_details['ransac_switch'] = float(TRAIN_RANSAC_CONSISTENCY)
         # Add FAR detailed metrics
         loss_details.update(far_details)
         loss_details['is_realestate_batch'] = float(is_realestate_batch)
+        loss_details['realestate_ratio'] = float(realestate_mask.float().mean().item())
         loss_details['num_valid_pairs'] = float(num_valid_pairs)
         if 'pose_loss' not in loss_details and isinstance(pose_loss, torch.Tensor):
             loss_details['pose_loss'] = pose_loss.item()
         loss_details['total_loss'] = total_loss.item()
+
+        # 描述子区分度监控 (M2/M3 gap). 启用方式: 环境变量 RELOC3R_DESC_MONITOR_EVERY=50 之类。
+        # gap 应稳定在 +0.7 附近 (训练前测过); 若塌到 <0.1 就是描述子坍缩, 立刻停止训练。
+        if DESC_MONITOR_EVERY > 0:
+            global _desc_monitor_step
+            _desc_monitor_step += 1
+            if _desc_monitor_step % DESC_MONITOR_EVERY == 1:
+                try:
+                    res = _compute_desc_gap(view1, view2, output1, output2, n_samples=400)
+                    if res is not None:
+                        m2, m3, n_valid = res
+                        gap = m2 - m3
+                        loss_details['desc_m2_mean'] = m2
+                        loss_details['desc_m3_mean'] = m3
+                        loss_details['desc_gap'] = gap
+                        loss_details['desc_gap_n_valid'] = n_valid
+                        if gap < 0.1:
+                            print(f"[DESC-MONITOR] ⚠ COLLAPSE WARNING step={_desc_monitor_step} "
+                                  f"M2={m2:+.3f} M3={m3:+.3f} gap={gap:+.3f} (gap<0.1, 描述子退化中)", flush=True)
+                        else:
+                            print(f"[DESC-MONITOR] step={_desc_monitor_step} "
+                                  f"M2={m2:+.3f} M3={m3:+.3f} gap={gap:+.3f} ({n_valid} pts)", flush=True)
+                except Exception as _e:
+                    print(f"[DESC-MONITOR] failed: {_e}", flush=True)
 
     # Result dictionary
     result = dict(view1=view1, view2=view2, pose1=output1, pose2=output2, 

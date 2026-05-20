@@ -822,11 +822,18 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
             for i in range(enc_depth)])
         self.enc_norm = norm_layer(enc_embed_dim)
 
-        # ViT decoder
+        # ViT decoder — ASYMMETRIC like MASt3R: dec_blocks for view1 branch, dec_blocks2 for view2.
+        # The two ModuleLists hold independent weights; MASt3R was trained with this asymmetry
+        # and the descriptor heads (downstream_head1/2) rely on it. Reloc3r originally shared one
+        # decoder for both branches — that graft is what destroyed descriptor matching.
+        # NB: dec_norm is shared between both branches (matches MASt3R/dust3r exactly).
         self.dec_depth = dec_depth
         self.dec_embed_dim = dec_embed_dim
-        self.decoder_embed = nn.Linear(enc_embed_dim, dec_embed_dim, bias=True)  # transfer from encoder to decoder 
+        self.decoder_embed = nn.Linear(enc_embed_dim, dec_embed_dim, bias=True)  # transfer from encoder to decoder
         self.dec_blocks = nn.ModuleList([
+            DecoderBlock(dec_embed_dim, dec_num_heads, mlp_ratio=mlp_ratio, qkv_bias=True, norm_layer=norm_layer, norm_mem=norm_im2_in_dec, rope=self.rope)
+            for i in range(dec_depth)])
+        self.dec_blocks2 = nn.ModuleList([
             DecoderBlock(dec_embed_dim, dec_num_heads, mlp_ratio=mlp_ratio, qkv_bias=True, norm_layer=norm_layer, norm_mem=norm_im2_in_dec, rope=self.rope)
             for i in range(dec_depth)])
         self.dec_norm = norm_layer(dec_embed_dim)
@@ -858,22 +865,28 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         # has_conf is needed by mast3r_head_factory. Pass the boolean bool(self.mast3r_conf_mode)
         has_conf_bool = bool(mast3r_conf_mode)
 
-        self.mast3r_head1 = mast3r_head_factory(
+        # TWO independent frozen MASt3R descriptor heads, matching MASt3R's asymmetric
+        # downstream_head1 / downstream_head2. desc_head1 is applied to dec_blocks branch
+        # output, desc_head2 to dec_blocks2 branch output. Loaded from MASt3R checkpoint
+        # (see train.py: downstream_head1->desc_head1, downstream_head2->desc_head2) and
+        # FROZEN during training — they act as the descriptor ruler. desc loss pulls the
+        # trainable decoders toward features that match the frozen heads' descriptor space.
+        self.desc_head1 = mast3r_head_factory(
             head_type=mast3r_head_type,
             output_mode=mast3r_output_mode,
             net=self,
             has_conf=has_conf_bool
         )
-        self.mast3r_head2 = mast3r_head_factory(
+        self.desc_head2 = mast3r_head_factory(
             head_type=mast3r_head_type,
             output_mode=mast3r_output_mode,
             net=self,
             has_conf=has_conf_bool
         )
 
-        # Wrap MASt3R heads with transpose_to_landscape
-        self.wrapped_mast3r_head1 = transpose_to_landscape(self.mast3r_head1, activate=landscape_only)
-        self.wrapped_mast3r_head2 = transpose_to_landscape(self.mast3r_head2, activate=landscape_only)
+        # Wrap with transpose_to_landscape (matches MASt3R head1 / head2)
+        self.wrapped_desc_head1 = transpose_to_landscape(self.desc_head1, activate=landscape_only)
+        self.wrapped_desc_head2 = transpose_to_landscape(self.desc_head2, activate=landscape_only)
 
         # ===== FAR-inspired Fusion Transformer =====
         # Initialize FusionTransformer with decoder embedding dimension
@@ -906,9 +919,10 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         freeze_all_params([self.patch_embed, self.enc_blocks])
 
     def freeze_desc(self):
-        #print("Freezing MASt3R Head parameters...")
-        # Freeze MASt3R Heads
-        freeze_all_params([self.mast3r_head1, self.mast3r_head2]) # Freeze the actual modules
+        # Freeze BOTH MASt3R descriptor heads — they are rulers, not trainable.
+        # decoder (dec_blocks / dec_blocks2) stays trainable so desc loss can pull
+        # the shared backbone features toward the frozen descriptor space.
+        freeze_all_params([self.desc_head1, self.desc_head2])
 
 
     def load_state_dict(self, ckpt, **kw):
@@ -953,6 +967,8 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         return (shape1, shape2), (feat1, feat2), (pos1, pos2)
 
     def _decoder(self, f1, pos1, f2, pos2):
+        # Asymmetric decoder, mirrors MASt3R/dust3r AsymmetricCroCo3DStereo._decoder.
+        # Branch 1 uses dec_blocks + dec_norm, branch 2 uses dec_blocks2 + dec_norm2.
         final_output = [(f1, f2)]  # before projection
 
         # project to decoder dim
@@ -960,15 +976,15 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         f2 = self.decoder_embed(f2)
 
         final_output.append((f1, f2))
-        for blk in self.dec_blocks:
+        for blk1, blk2 in zip(self.dec_blocks, self.dec_blocks2):
             # img1 side
-            f1, _ = blk(*final_output[-1][::+1], pos1, pos2)
+            f1, _ = blk1(*final_output[-1][::+1], pos1, pos2)
             # img2 side
-            f2, _ = blk(*final_output[-1][::-1], pos2, pos1)
+            f2, _ = blk2(*final_output[-1][::-1], pos2, pos1)
             # store the result
             final_output.append((f1, f2))
 
-        # normalize last output
+        # normalize last output (shared dec_norm for both branches, matches MASt3R/dust3r)
         del final_output[1]  # duplicate with final_output[0]
         final_output[-1] = tuple(map(self.dec_norm, final_output[-1]))
         return zip(*final_output)
@@ -1073,8 +1089,16 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
             #             print(f"  - Cycle consistency error: {cycle_err:.6f} (should be ~0)")
             #     print("=== END POSE CHECK ===\n")
 
-            mast3r_output1 = self.wrapped_mast3r_head1(dec1_float, shape1) # Returns {'pts3d': ..., 'conf': ..., 'desc': ..., ...}
-            mast3r_output2 = self.wrapped_mast3r_head2(dec2_float, shape2) # Returns similar dict
+            # Asymmetric: desc_head1 reads dec_blocks output, desc_head2 reads dec_blocks2 output.
+            # Both heads frozen — they are the descriptor ruler used by desc loss in training.
+            # 推理时不需要 descriptor (eval 只取 pose_head 输出), 跳过这两个 head 节省计算 ->
+            # 推理图 = encoder + decoder + pose_head, 与 vanilla reloc3r pose 路径完全等价.
+            if self.training:
+                mast3r_output1 = self.wrapped_desc_head1(dec1_float, shape1) # {'pts3d','conf','desc','desc_conf'}
+                mast3r_output2 = self.wrapped_desc_head2(dec2_float, shape2)
+            else:
+                mast3r_output1 = {}
+                mast3r_output2 = {}
 
         output1 = {**pose1, **mast3r_output1} # Combine pose and mast3r outputs for view 1
         output2 = {**pose2, **mast3r_output2} # Combine pose and mast3r outputs for view 2
@@ -1116,8 +1140,10 @@ class Reloc3rRelpose(nn.Module, PyTorchModelHubMixin):
         #print("=== END MODEL OUTPUT CHECK ===\n")
 
         # ===== FAR-inspired Pose Fusion =====
-        # FAR模块应该在训练和推理时都运行
-        if 'desc' in output1 and 'desc' in output2:
+        # DESC_ONLY 测试模式下跳过 FusionTransformer —— 它的输出只喂 far_loss(权重0),纯浪费算力
+        # (~49k token 的 O(N^2) 自注意力,是单次前向最大的一块开销)
+        # 推理时也跳过 -> 配合上面 desc head 的 if self.training, 推理路径完全等于 vanilla pose-only.
+        if self.training and os.environ.get("RELOC3R_DESC_ONLY", "0") != "1" and 'desc' in output1 and 'desc' in output2:
             # 提取描述子
             desc1 = output1['desc']  # [B, H, W, D]
             desc2 = output2['desc']  # [B, H, W, D]
